@@ -65,27 +65,43 @@ export async function imageToModelInput(
 ): Promise<PreprocessResult> {
   const dims = await getImageSize(uri);
 
-  // Single native pass: resize shortest side to SIZE (aspect preserved), then
-  // center-crop to exactly SIZE x SIZE. Crop offsets are computed analytically
-  // so no second ImageManipulator round-trip is needed.
-  const scale = SIZE / Math.min(dims.width, dims.height);
-  const resizedW = Math.max(SIZE, Math.round(dims.width * scale));
-  const resizedH = Math.max(SIZE, Math.round(dims.height * scale));
+  // Step 1: resize shortest side to SIZE (aspect preserved). Using a single
+  // dimension lets ImageManipulator normalize EXIF orientation without
+  // squashing if Image.getSize() reported pre-rotation dimensions.
+  const resizeAction =
+    dims.width <= dims.height ? { resize: { width: SIZE } } : { resize: { height: SIZE } };
+  let resized = await ImageManipulator.manipulateAsync(uri, [resizeAction], {
+    compress: 1,
+    format: ImageManipulator.SaveFormat.JPEG,
+  });
+
+  // If EXIF rotation swapped width/height relative to Image.getSize(), re-run
+  // resizing along the actual shorter side.
+  if (Math.min(resized.width, resized.height) < SIZE) {
+    const fallbackAction =
+      resized.width < resized.height ? { resize: { width: SIZE } } : { resize: { height: SIZE } };
+    resized = await ImageManipulator.manipulateAsync(uri, [fallbackAction], {
+      compress: 1,
+      format: ImageManipulator.SaveFormat.JPEG,
+    });
+  }
+
+  // Step 2: center-crop to exactly SIZE x SIZE at max JPEG quality (compress: 1)
+  // so jpeg-js can decode without 0.85 quantization artifacts.
   const cropped = await ImageManipulator.manipulateAsync(
-    uri,
+    resized.uri,
     [
-      { resize: { width: resizedW, height: resizedH } },
       {
         crop: {
-          originX: Math.floor((resizedW - SIZE) / 2),
-          originY: Math.floor((resizedH - SIZE) / 2),
-          width: SIZE,
-          height: SIZE,
+          originX: Math.max(0, Math.floor((resized.width - SIZE) / 2)),
+          originY: Math.max(0, Math.floor((resized.height - SIZE) / 2)),
+          width: Math.min(SIZE, resized.width),
+          height: Math.min(SIZE, resized.height),
         },
       },
     ],
     {
-      compress: 0.85,
+      compress: 1,
       format: ImageManipulator.SaveFormat.JPEG,
       base64: true,
     },
@@ -136,20 +152,21 @@ export async function imageToModelInput(
   const varB = sumB2 / totalPx - (sumB / totalPx) ** 2;
   const textureVariance = (varR + varG + varB) / 3;
 
-  // Measure edge gradient sharpness across adjacent pixels (subsampled by 2 for sub-millisecond execution).
+  // Measure edge gradient sharpness across full luma (ITU-R BT.601) on adjacent
+  // pixels (subsampled by 2 for sub-millisecond execution).
+  const lumaAt = (byteIdx: number) =>
+    0.299 * px[byteIdx] + 0.587 * px[byteIdx + 1] + 0.114 * px[byteIdx + 2];
+
   let gradSum = 0;
   let gradCount = 0;
   for (let y = 0; y < SIZE - 1; y += 2) {
     const rowOffset = y * SIZE;
     const nextRowOffset = (y + 1) * SIZE;
     for (let x = 0; x < SIZE - 1; x += 2) {
-      const idx = (rowOffset + x) * 4;
-      const idxRight = (rowOffset + x + 1) * 4;
-      const idxDown = (nextRowOffset + x) * 4;
-      const r = px[idx];
-      const rR = px[idxRight];
-      const rD = px[idxDown];
-      gradSum += Math.abs(r - rR) + Math.abs(r - rD);
+      const y0 = lumaAt((rowOffset + x) * 4);
+      const yR = lumaAt((rowOffset + x + 1) * 4);
+      const yD = lumaAt((nextRowOffset + x) * 4);
+      gradSum += Math.abs(y0 - yR) + Math.abs(y0 - yD);
       gradCount += 2;
     }
   }

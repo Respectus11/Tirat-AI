@@ -14,8 +14,6 @@ module.exports = [
     rules: {
       "react-compiler/react-compiler": "off",
       "react-hooks/refs": "off",
-      "react-hooks/exhaustive-deps": "off",
-      "@typescript-eslint/no-unused-vars": "off",
     },
   },
 ];

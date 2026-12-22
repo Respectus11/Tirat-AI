@@ -12,7 +12,6 @@ import { loadTensorflowModel, type TfliteModel } from "react-native-fast-tflite"
 import { Asset } from "expo-asset";
 import * as FileSystem from "expo-file-system/legacy";
 import labels from "../../assets/models/labels.json";
-import redchiliLabels from "../../assets/models/redchili_labels.json";
 import { CONFIDENCE_THRESHOLD, RED_RATIO_MIN, SHARPNESS_MIN, TEFF_BROWN_RATIO_MIN, TEXTURE_VARIANCE_MIN } from "../config";
 import { imageToModelInput } from "./preprocess";
 
@@ -102,23 +101,25 @@ function getModel(foodType: FoodType = "redchili"): Promise<TfliteModel> {
 }
 
 /**
- * Warm up both models right after launch so the first scan doesn't pay the
+ * Warm up active models right after launch so the first scan doesn't pay the
  * native model-load cost while the user is watching the analyzing screen.
+ * Skips the dummy teff model when `labels.dummy` is true.
  */
 export async function preloadModels(): Promise<void> {
-  const results = await Promise.allSettled([getModel("teff"), getModel("redchili")]);
+  const targets: FoodType[] = labels.dummy ? ["redchili"] : ["teff", "redchili"];
+  const results = await Promise.allSettled(targets.map((ft) => getModel(ft)));
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
     if (r.status === "rejected") {
       // Never swallow preload failures silently — they show up in logcat.
-      console.warn(`[tflite] preload of model #${i} failed: ${String(r.reason)}`);
+      console.warn(`[tflite] preload of ${targets[i]} model failed: ${String(r.reason)}`);
     }
   }
 }
 
 export interface AnalysisOk {
   status: "ok";
-  verdict: VerdictKey;
+  verdict: VerdictKey | "inconclusive";
   confidence: number;
   estPct: number | null;
   foodType: FoodType;
@@ -126,6 +127,7 @@ export interface AnalysisOk {
 export interface AnalysisFailed {
   status: "model_error" | "error" | "not_food" | "blurry";
   message: string;
+  reason?: "texture" | "color";
 }
 export type AnalysisResult = AnalysisOk | AnalysisFailed;
 
@@ -139,16 +141,22 @@ export async function analyzePhoto(
   photoUri: string,
   foodType: FoodType = "redchili",
 ): Promise<AnalysisResult> {
+  let model: TfliteModel;
   try {
-    const model = await getModel(foodType);
+    model = await getModel(foodType);
+  } catch (err) {
+    return { status: "model_error", message: String(err) };
+  }
+
+  try {
     const { input, redRatio, brownRatio, textureVariance, sharpnessScore } = await imageToModelInput(photoUri);
-    const outputs: ArrayBuffer[] = model.runSync([input.buffer as ArrayBuffer]);
 
     // Universal texture gate: solid-color surfaces (walls, screens, paper,
     // dark pockets) have near-zero pixel variance — not food for any mode.
     if (textureVariance < TEXTURE_VARIANCE_MIN) {
       return {
         status: "not_food",
+        reason: "texture",
         message: `Image texture variance ${textureVariance.toFixed(0)} < minimum ${TEXTURE_VARIANCE_MIN} — appears to be a uniform surface, not a food sample`,
       };
     }
@@ -168,10 +176,12 @@ export async function analyzePhoto(
       if (redRatio < RED_RATIO_MIN) {
         return {
           status: "not_food",
+          reason: "color",
           message: `Red-dominant pixel ratio ${(redRatio * 100).toFixed(0)}% < threshold`,
         };
       }
 
+      const outputs: ArrayBuffer[] = model.runSync([input.buffer as ArrayBuffer]);
       const classKeys = REDCHILI_CLASS_KEYS;
       const verdictBuf = outputs.find((b) => b.byteLength === classKeys.length * 4);
       if (!verdictBuf) {
@@ -185,9 +195,10 @@ export async function analyzePhoto(
       const verdictProbs = new Float32Array(verdictBuf);
       const idx = argmax(verdictProbs);
       const confidence = verdictProbs[idx];
+      const verdict = confidence < CONFIDENCE_THRESHOLD ? "inconclusive" : classKeys[idx];
       return {
         status: "ok",
-        verdict: classKeys[idx],
+        verdict,
         confidence,
         estPct: null,
         foodType,
@@ -199,9 +210,11 @@ export async function analyzePhoto(
     if (brownRatio < TEFF_BROWN_RATIO_MIN) {
       return {
         status: "not_food",
+        reason: "color",
         message: `Brown/tan pixel ratio ${(brownRatio * 100).toFixed(0)}% < threshold — does not look like teff flour`,
       };
     }
+    const outputs: ArrayBuffer[] = model.runSync([input.buffer as ArrayBuffer]);
     const verdictBuf = outputs.find((b) => b.byteLength === TEFF_CLASS_KEYS.length * 4);
     const pctBuf = outputs.find((b) => b.byteLength === PCT_BINS.length * 4);
     if (!verdictBuf || !pctBuf) {

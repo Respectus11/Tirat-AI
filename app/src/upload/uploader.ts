@@ -10,20 +10,47 @@
 //   3. On success call markUploaded(resultId); keep failures pending.
 //   4. Add exponential backoff / Wi-Fi-only gating before production release.
 
+import { isUploadConfigured, UPLOAD_ENDPOINT } from "../config";
 import { nextPendingUploads } from "../db/db";
 
-export const UPLOAD_ENDPOINT = "https://api.tirat.example/v1/contributions"; // placeholder
-export function getUploadEndpoint(): string { return UPLOAD_ENDPOINT; }
+export { UPLOAD_ENDPOINT };
+export function getUploadEndpoint(): string {
+  return UPLOAD_ENDPOINT;
+}
 
-export async function flushQueue(): Promise<{ uploaded: number; note: string }> {
+export interface FlushResult {
+  uploaded: number;
+  failed: number;
+  configured: boolean;
+  note: string;
+}
+
+export async function flushQueue(): Promise<FlushResult> {
+  if (!isUploadConfigured()) {
+    return {
+      uploaded: 0,
+      failed: 0,
+      configured: false,
+      note: "Upload endpoint not configured",
+    };
+  }
+
   const batch = nextPendingUploads(10);
-  if (batch.length === 0) return { uploaded: 0, note: "Queue empty" };
+  if (batch.length === 0) {
+    return { uploaded: 0, failed: 0, configured: true, note: "Queue empty" };
+  }
 
-  // STUB: pretend success for at most one item so the status flags can be
-  // exercised in demos, then stop. No network calls are made anywhere here yet.
-  if (__DEV__) console.log(
-    `[uploader] STUB flush of ${batch.length} queued sample(s) to ${UPLOAD_ENDPOINT} skipped`,
-  );
-  return { uploaded: 0, note: `Backend (${UPLOAD_ENDPOINT}) not wired up yet` };
+  // STUB: backend ingestion endpoint is not wired up yet.
+  if (__DEV__) {
+    console.log(
+      `[uploader] STUB flush of ${batch.length} queued sample(s) to ${UPLOAD_ENDPOINT} skipped`,
+    );
+  }
+  return {
+    uploaded: 0,
+    failed: 0,
+    configured: true,
+    note: `Backend (${UPLOAD_ENDPOINT}) not wired up yet`,
+  };
 }
 

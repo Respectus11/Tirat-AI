@@ -46,7 +46,7 @@
     "start": "expo start",
     "android": "expo run:android",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src --max-warnings 10",
+    "lint": "eslint src app --max-warnings 10",
     "test": "vitest run"
   },
   "private": true

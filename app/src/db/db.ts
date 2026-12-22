@@ -89,15 +89,31 @@ export function saveResult(r: {
   return Number(res.lastInsertRowId);
 }
 
-export function getHistory(limit = 200): HistoryRow[] {
+export function getHistory(limit = HISTORY_LIMIT): HistoryRow[] {
   return db.getAllSync<HistoryRow>(
-    `SELECT r.*, CASE WHEN q.result_id IS NULL THEN 0 ELSE 1 END AS queued
+    `SELECT r.*, CASE WHEN q.status = 'pending' THEN 1 ELSE 0 END AS queued
      FROM results r
      LEFT JOIN upload_queue q ON q.result_id = r.id
      ORDER BY r.id DESC
      LIMIT ?`,
     [limit],
   );
+}
+
+export async function deleteScanById(id: number): Promise<void> {
+  const row = db.getFirstSync<{ photo_path: string }>(
+    `SELECT photo_path FROM results WHERE id = ?`,
+    [id],
+  );
+  if (row?.photo_path) {
+    try {
+      deleteFile(row.photo_path);
+    } catch {
+      // best-effort cleanup
+    }
+  }
+  db.runSync(`DELETE FROM upload_queue WHERE result_id = ?`, [id]);
+  db.runSync(`DELETE FROM results WHERE id = ?`, [id]);
 }
 
 /** Keeps only the newest HISTORY_LIMIT rows, deleting their photos from disk too. */

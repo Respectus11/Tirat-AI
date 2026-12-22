@@ -44,3 +44,8 @@ export const SHARPNESS_MIN = 2.4;
 
 /** Max history rows kept locally; photos of older rows are pruned with them. */
 export const HISTORY_LIMIT = 500;
+
+/** Optional opt-in contribution endpoint (set via EXPO_PUBLIC_UPLOAD_URL). */
+export const UPLOAD_ENDPOINT = (process.env.EXPO_PUBLIC_UPLOAD_URL ?? "").trim();
+
+export const isUploadConfigured = (): boolean => UPLOAD_ENDPOINT.length > 0;
