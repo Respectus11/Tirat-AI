@@ -38,35 +38,32 @@ from sklearn.metrics import (
     roc_curve,
 )
 
+from data_prep_redchili import build_file_lists
+from test_helpers import (
+    CONFIDENCE_THRESHOLD,
+    IMG_SIZE,
+    RED_RATIO_MIN,
+    SHARPNESS_MIN,
+    TEXTURE_VARIANCE_MIN,
+    TFLiteClassifier,
+    compute_app_gates,
+    get_heldout_test_by_folder,
+    load_and_center_crop,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = REPO_ROOT / "model_training" / "data_redchili" / "raw"
 OUTPUTS_DIR = REPO_ROOT / "model_training" / "redchili" / "outputs" / "ultra_test"
 TFLITE_PATH = REPO_ROOT / "app" / "assets" / "models" / "redchili_model.tflite"
 
-IMG_SIZE = 224
-CONFIDENCE_THRESHOLD = 0.70
-RED_RATIO_MIN = 0.12
-TEXTURE_VARIANCE_MIN = 150.0
 
-# ----------------- Classifier Wrapper -----------------
-class UltraTFLiteClassifier:
-    def __init__(self, model_path: Path):
-        self.interpreter = tf.lite.Interpreter(model_path=str(model_path))
-        self.interpreter.allocate_tensors()
-        self.input_details = self.interpreter.get_input_details()
-        self.output_details = self.interpreter.get_output_details()
-
+class UltraTFLiteClassifier(TFLiteClassifier):
     def predict_one(self, img_array: np.ndarray) -> np.ndarray:
-        if img_array.ndim == 3:
-            img_array = np.expand_dims(img_array, 0)
-        img_array = img_array.astype(np.float32)
-        self.interpreter.set_tensor(self.input_details[0]["index"], img_array)
-        self.interpreter.invoke()
-        out = self.interpreter.get_tensor(self.output_details[0]["index"])
-        return out[0]  # [p_pure, p_adulterated]
+        return self.predict(img_array)
 
     def benchmark_latency(self, n_runs: int = 500) -> dict:
-        dummy = np.random.uniform(0, 255, (1, IMG_SIZE, IMG_SIZE, 3)).astype(np.float32)
+        rng = np.random.default_rng(42)
+        dummy = rng.uniform(0, 255, (1, IMG_SIZE, IMG_SIZE, 3)).astype(np.float32)
         # Warmup
         for _ in range(25):
             self.interpreter.set_tensor(self.input_details[0]["index"], dummy)
@@ -93,38 +90,11 @@ class UltraTFLiteClassifier:
         }
 
 
-def check_app_gates(img_array: np.ndarray) -> tuple[float, float, bool]:
-    r = img_array[:, :, 0]
-    g = img_array[:, :, 1]
-    b = img_array[:, :, 2]
-    total_px = IMG_SIZE * IMG_SIZE
-    red_mask = (r > 90) & (r > g * 1.35) & (r > b * 1.1)
-    red_ratio = float(np.sum(red_mask) / total_px)
-
-    var_r = np.var(r)
-    var_g = np.var(g)
-    var_b = np.var(b)
-    texture_var = float((var_r + var_g + var_b) / 3.0)
-
-    passed = (red_ratio >= RED_RATIO_MIN) and (texture_var >= TEXTURE_VARIANCE_MIN)
-    return red_ratio, texture_var, passed
-
-
-def load_image_square(path: Path) -> Image.Image:
-    with Image.open(path) as img:
-        img = img.convert("RGB")
-        w, h = img.size
-        min_dim = min(w, h)
-        left = (w - min_dim) // 2
-        top = (h - min_dim) // 2
-        return img.crop((left, top, left + min_dim, top + min_dim)).resize((IMG_SIZE, IMG_SIZE), Image.Resampling.BILINEAR)
-
-
 # ----------------- 1. Large-Scale Dataset Evaluation -----------------
 def run_full_dataset_audit(clf: UltraTFLiteClassifier, max_samples_per_dir: int = 150) -> dict:
-    print("\n[ULTRA-1] Running Full Dataset Scale & Breadth Audit...")
-    all_dirs = sorted([d for d in RAW_DIR.iterdir() if d.is_dir()])
-    
+    print("\n[ULTRA-1] Running Held-Out Test Split Audit...")
+    by_folder = get_heldout_test_by_folder()
+
     y_true_all = []
     y_pred_all = []
     y_prob_adulterated = []
@@ -132,12 +102,10 @@ def run_full_dataset_audit(clf: UltraTFLiteClassifier, max_samples_per_dir: int 
 
     rng = np.random.RandomState(42)
 
-    for folder in all_dirs:
-        is_pure = folder.name in ("C1_PWH", "WH00")
-        label = 0 if is_pure else 1
-        img_files = sorted(list(folder.glob("*.jpg")) + list(folder.glob("*.jpeg")) + list(folder.glob("*.png")))
+    for folder_name, (img_files, label) in by_folder.items():
         if not img_files:
             continue
+        is_pure = label == 0
 
         selected = [img_files[i] for i in rng.permutation(len(img_files))[:max_samples_per_dir]]
         dir_correct = 0
@@ -145,9 +113,9 @@ def run_full_dataset_audit(clf: UltraTFLiteClassifier, max_samples_per_dir: int 
         gates_passed = 0
 
         for p in selected:
-            pil_img = load_image_square(p)
+            pil_img = load_and_center_crop(p)
             arr = np.array(pil_img, dtype=np.float32)
-            _, _, passed = check_app_gates(arr)
+            _, _, _, passed = compute_app_gates(arr)
             if passed:
                 gates_passed += 1
 
@@ -165,14 +133,14 @@ def run_full_dataset_audit(clf: UltraTFLiteClassifier, max_samples_per_dir: int 
 
         n_dir = len(selected)
         acc = dir_correct / n_dir
-        per_dir_stats[folder.name] = {
+        per_dir_stats[folder_name] = {
             "samples": n_dir,
             "accuracy": round(acc, 4),
             "avg_confidence": round(float(np.mean(confs)), 4),
             "gate_pass_rate": round(gates_passed / n_dir, 4),
             "type": "pure" if is_pure else "adulterated",
         }
-        print(f"   Folder {folder.name:10s} ({n_dir:3d} imgs) -> Acc: {acc*100:5.1f}% | Avg Conf: {np.mean(confs)*100:5.1f}%")
+        print(f"   Folder {folder_name:10s} ({n_dir:3d} imgs) -> Acc: {acc*100:5.1f}% | Avg Conf: {np.mean(confs)*100:5.1f}%")
 
     y_true_all = np.array(y_true_all)
     y_pred_all = np.array(y_pred_all)
@@ -206,7 +174,7 @@ def run_full_dataset_audit(clf: UltraTFLiteClassifier, max_samples_per_dir: int 
 
 # ----------------- 2. Concentration Tier Curve -----------------
 def run_concentration_tier_analysis(clf: UltraTFLiteClassifier) -> dict:
-    print("\n[ULTRA-2] Running Concentration Sensitivity Curve Analysis...")
+    print("\n[ULTRA-2] Running Concentration Sensitivity Curve Analysis (Held-Out Test Split)...")
     tiers = {
         "0% (Pure)": ["C1_PWH", "WH00"],
         "5% (Subtle Adulteration)": ["WHBM_5", "WHGM_5", "WHRB_5", "WHWB_5", "WHWS_5"],
@@ -214,6 +182,7 @@ def run_concentration_tier_analysis(clf: UltraTFLiteClassifier) -> dict:
         "15% (Heavy Adulteration)": ["WHBM_15", "WHGM_15", "WHRB_15", "WHWB_15", "WHWS_15"],
     }
 
+    by_folder = get_heldout_test_by_folder()
     tier_results = {}
     rng = np.random.RandomState(123)
 
@@ -226,15 +195,14 @@ def run_concentration_tier_analysis(clf: UltraTFLiteClassifier) -> dict:
         total = 0
 
         for f_name in folder_names:
-            f_path = RAW_DIR / f_name
-            if not f_path.exists():
+            imgs = by_folder.get(f_name, ([], target_label))[0]
+            if not imgs:
                 continue
-            imgs = sorted(list(f_path.glob("*.jpg")))
             sample_count = min(60, len(imgs))
             selected = [imgs[i] for i in rng.permutation(len(imgs))[:sample_count]]
 
             for p in selected:
-                pil_img = load_image_square(p)
+                pil_img = load_and_center_crop(p)
                 arr = np.array(pil_img, dtype=np.float32)
                 probs = clf.predict_one(arr)
                 pred = int(np.argmax(probs))
@@ -259,10 +227,14 @@ def run_concentration_tier_analysis(clf: UltraTFLiteClassifier) -> dict:
 
 # ----------------- 3. Realistic Mobile Circumstance Matrix -----------------
 def run_mobile_circumstances_matrix(clf: UltraTFLiteClassifier, n_samples: int = 80) -> dict:
-    print("\n[ULTRA-3] Running Realistic Smartphone Circumstance Matrix...")
-    # Gather balanced test images
-    pure_candidates = sorted(list((RAW_DIR / "C1_PWH").glob("*.jpg")) + list((RAW_DIR / "WH00").glob("*.jpg")))
-    adulterated_candidates = sorted(list((RAW_DIR / "WHWB_10").glob("*.jpg")) + list((RAW_DIR / "WHWS_10").glob("*.jpg")) + list((RAW_DIR / "WHRB_10").glob("*.jpg")))
+    print("\n[ULTRA-3] Running Realistic Smartphone Circumstance Matrix (Held-Out Test Split)...")
+    splits, _ = build_file_lists()
+    test_paths, test_labels = splits["test"]
+    pure_candidates = [Path(p) for p, l in zip(test_paths, test_labels) if l == 0]
+    adulterated_candidates = [Path(p) for p, l in zip(test_paths, test_labels) if l == 1]
+    if not pure_candidates or not adulterated_candidates:
+        print("  [WARN] Insufficient held-out test samples, skipping circumstances matrix.")
+        return {}
 
     rng = np.random.RandomState(99)
     p_sel = [pure_candidates[i] for i in rng.permutation(len(pure_candidates))[: n_samples // 2]]
@@ -292,11 +264,11 @@ def run_mobile_circumstances_matrix(clf: UltraTFLiteClassifier, n_samples: int =
         gates_passed = 0
 
         for path, true_label in eval_set:
-            base_pil = load_image_square(path)
+            base_pil = load_and_center_crop(path)
             transformed = transform_fn(base_pil)
             arr = np.array(transformed, dtype=np.float32)
 
-            _, _, passed = check_app_gates(arr)
+            _, _, _, passed = compute_app_gates(arr)
             if passed:
                 gates_passed += 1
 
@@ -324,7 +296,8 @@ def run_mobile_circumstances_matrix(clf: UltraTFLiteClassifier, n_samples: int =
 
 def add_iso_noise(pil_img: Image.Image, noise_std: float = 10.0) -> Image.Image:
     arr = np.array(pil_img, dtype=np.float32)
-    noise = np.random.normal(0, noise_std, arr.shape)
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0, noise_std, arr.shape)
     noisy = np.clip(arr + noise, 0, 255).astype(np.uint8)
     return Image.fromarray(noisy)
 
@@ -380,17 +353,18 @@ def run_lookalike_stress_test(clf: UltraTFLiteClassifier) -> dict:
         "White Paper / Empty Plate": np.full((IMG_SIZE, IMG_SIZE, 3), 245.0, dtype=np.float32),
     }
 
-    # Add real noise textures
+    # Add real noise textures (seeded for reproducibility)
+    rng = np.random.default_rng(42)
     for name in list(test_cases.keys()):
         base = test_cases[name]
-        noise = np.random.normal(0, 12, base.shape).astype(np.float32)
+        noise = rng.normal(0, 12, base.shape).astype(np.float32)
         test_cases[name] = np.clip(base + noise, 0, 255)
 
     results = {}
     blocked_count = 0
 
     for name, arr in test_cases.items():
-        rr, tv, passed_gates = check_app_gates(arr)
+        rr, tv, sharp, passed_gates = compute_app_gates(arr)
         probs = clf.predict_one(arr)
         pred = int(np.argmax(probs))
         conf = float(probs[pred])
@@ -406,12 +380,15 @@ def run_lookalike_stress_test(clf: UltraTFLiteClassifier) -> dict:
             rejection_reason.append("Color Gate (<12% Red)")
         if tv < TEXTURE_VARIANCE_MIN:
             rejection_reason.append("Texture Variance (<150)")
+        if sharp < SHARPNESS_MIN:
+            rejection_reason.append(f"Sharpness (<{SHARPNESS_MIN})")
         if not is_conclusive:
             rejection_reason.append("Low Confidence (<70%)")
 
         results[name] = {
             "red_ratio": round(rr, 4),
             "texture_variance": round(tv, 2),
+            "sharpness_score": round(sharp, 2),
             "passed_gates": passed_gates,
             "model_pred": "pure" if pred == 0 else "adulterated",
             "model_confidence": round(conf, 4),

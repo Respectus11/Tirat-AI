@@ -22,85 +22,42 @@ import numpy as np
 import tensorflow as tf
 from PIL import Image, ImageEnhance, ImageFilter
 
+from data_prep_redchili import build_file_lists
+from test_helpers import (
+    CONFIDENCE_THRESHOLD,
+    IMG_SIZE,
+    RED_RATIO_MIN,
+    SHARPNESS_MIN,
+    TEXTURE_VARIANCE_MIN,
+    TFLiteClassifier,
+    compute_app_gates,
+    get_heldout_test_by_folder,
+    load_and_center_crop,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = REPO_ROOT / "model_training" / "data_redchili" / "raw"
 OUTPUTS_DIR = REPO_ROOT / "model_training" / "redchili" / "outputs"
 TFLITE_PATH = REPO_ROOT / "app" / "assets" / "models" / "redchili_model.tflite"
 KERAS_PATH = OUTPUTS_DIR / "redchili_model.keras"
 
-IMG_SIZE = 224
-CONFIDENCE_THRESHOLD = 0.70
-RED_RATIO_MIN = 0.12
-TEXTURE_VARIANCE_MIN = 150.0
-
-# ----------------- TFLite Helper -----------------
-class TFLiteClassifier:
-    def __init__(self, model_path: Path):
-        self.interpreter = tf.lite.Interpreter(model_path=str(model_path))
-        self.interpreter.allocate_tensors()
-        self.input_details = self.interpreter.get_input_details()
-        self.output_details = self.interpreter.get_output_details()
-
-    def predict(self, img_array: np.ndarray) -> np.ndarray:
-        # Expects [1, 224, 224, 3] float32 in range 0..255
-        if img_array.ndim == 3:
-            img_array = np.expand_dims(img_array, 0)
-        img_array = img_array.astype(np.float32)
-        self.interpreter.set_tensor(self.input_details[0]["index"], img_array)
-        self.interpreter.invoke()
-        out = self.interpreter.get_tensor(self.output_details[0]["index"])
-        return out[0]  # [prob_pure, prob_adulterated]
-
-
-def compute_rejection_gates(img_array: np.ndarray) -> tuple[float, float]:
-    """Computes redRatio and textureVariance exactly as in app/src/ml/preprocess.ts."""
-    r = img_array[:, :, 0]
-    g = img_array[:, :, 1]
-    b = img_array[:, :, 2]
-    total_px = IMG_SIZE * IMG_SIZE
-
-    # Red gate: r > 90 and r > g * 1.35 and r > b * 1.1
-    red_mask = (r > 90) & (r > g * 1.35) & (r > b * 1.1)
-    red_ratio = float(np.sum(red_mask) / total_px)
-
-    # Texture variance across channels
-    var_r = np.var(r)
-    var_g = np.var(g)
-    var_b = np.var(b)
-    texture_var = float((var_r + var_g + var_b) / 3.0)
-
-    return red_ratio, texture_var
-
 
 def load_and_resize(path: Path) -> np.ndarray:
-    with Image.open(path) as img:
-        img = img.convert("RGB")
-        # center crop to square then resize
-        w, h = img.size
-        min_dim = min(w, h)
-        left = (w - min_dim) // 2
-        top = (h - min_dim) // 2
-        img = img.crop((left, top, left + min_dim, top + min_dim))
-        img = img.resize((IMG_SIZE, IMG_SIZE), Image.Resampling.BILINEAR)
-        return np.array(img, dtype=np.float32)
+    return np.array(load_and_center_crop(path), dtype=np.float32)
 
 
 # ----------------- Test Suite 1: Granular Breakdown -----------------
 def run_granular_test(clf: TFLiteClassifier, max_per_category: int = 100) -> dict:
-    print("\n--- Running Test 1: Granular Breakdown by Category & Concentration ---")
+    print("\n--- Running Test 1: Granular Breakdown by Category & Concentration (Held-Out Test Split) ---")
     results = {}
 
-    folders = sorted([d for d in RAW_DIR.iterdir() if d.is_dir()])
-    for folder in folders:
-        f_name = folder.name
-        is_pure = f_name in ("C1_PWH", "WH00")
-        true_label = 0 if is_pure else 1
-
-        all_imgs = sorted(list(folder.glob("*.jpg")) + list(folder.glob("*.jpeg")) + list(folder.glob("*.png")))
+    by_folder = get_heldout_test_by_folder()
+    for f_name, (all_imgs, true_label) in by_folder.items():
         if not all_imgs:
             continue
+        is_pure = true_label == 0
 
-        # Deterministic sample
+        # Deterministic sample from held-out test split only
         rng = np.random.RandomState(42)
         indices = rng.permutation(len(all_imgs))[:max_per_category]
         sampled = [all_imgs[i] for i in indices]
@@ -112,8 +69,8 @@ def run_granular_test(clf: TFLiteClassifier, max_per_category: int = 100) -> dic
 
         for p in sampled:
             arr = load_and_resize(p)
-            rr, tv = compute_rejection_gates(arr)
-            if rr >= RED_RATIO_MIN and tv >= TEXTURE_VARIANCE_MIN:
+            _, _, _, passed = compute_app_gates(arr)
+            if passed:
                 gate_passed += 1
 
             probs = clf.predict(arr)
@@ -137,7 +94,7 @@ def run_granular_test(clf: TFLiteClassifier, max_per_category: int = 100) -> dic
             "accuracy": round(acc, 4),
             "avg_confidence": round(avg_conf, 4),
             "low_confidence_count": low_conf,
-            "gate_pass_rate": round(gate_passed / total, 4),
+            "gate_pass_rate": round(gate_passed / total, 4) if total > 0 else 0.0,
             "expected_class": "pure" if is_pure else "adulterated",
         }
         print(f"  [{f_name:9s}] Acc: {acc*100:5.1f}% | Avg Conf: {avg_conf*100:5.1f}% | Gate Pass: {gate_passed}/{total} | Expected: {'pure' if is_pure else 'adulterated'}")
@@ -147,13 +104,16 @@ def run_granular_test(clf: TFLiteClassifier, max_per_category: int = 100) -> dic
 
 # ----------------- Test Suite 2: TFLite vs Keras Parity -----------------
 def run_tflite_keras_parity(clf: TFLiteClassifier, keras_path: Path, n_samples: int = 60) -> dict:
-    print("\n--- Running Test 2: TFLite FP16 vs Keras FP32 Parity Check ---")
+    print("\n--- Running Test 2: TFLite FP16 vs Keras FP32 Parity Check (Held-Out Test Split) ---")
     if not keras_path.exists():
         print("  [WARN] Keras model not found, skipping parity test.")
         return {}
 
-    keras_model = tf.keras.models.load_model(str(keras_path))
-    test_imgs = sorted(list(RAW_DIR.rglob("*.jpg")))[:n_samples]
+    keras_model = tf.keras.models.load_model(str(keras_path), compile=False)
+    splits, _ = build_file_lists()
+    test_imgs = [Path(p) for p in splits["test"][0][:n_samples]]
+    if not test_imgs:
+        return {}
 
     max_abs_diff = 0.0
     diffs = []
@@ -188,11 +148,15 @@ def run_tflite_keras_parity(clf: TFLiteClassifier, keras_path: Path, n_samples: 
 
 # ----------------- Test Suite 3: Mobile Camera Robustness -----------------
 def run_robustness_stress_test(clf: TFLiteClassifier, n_samples: int = 50) -> dict:
-    print("\n--- Running Test 3: Camera Perturbation & Robustness Stress Test ---")
-    # Mix of pure and adulterated samples
-    pure_imgs = sorted(list((RAW_DIR / "C1_PWH").glob("*.jpg")))[: n_samples // 2]
-    adulterated_imgs = sorted(list((RAW_DIR / "WHWB_10").glob("*.jpg")))[: n_samples // 2]
+    print("\n--- Running Test 3: Camera Perturbation & Robustness Stress Test (Held-Out Test Split) ---")
+    splits, _ = build_file_lists()
+    test_paths, test_labels = splits["test"]
+    pure_imgs = [Path(p) for p, l in zip(test_paths, test_labels) if l == 0][: n_samples // 2]
+    adulterated_imgs = [Path(p) for p, l in zip(test_paths, test_labels) if l == 1][: n_samples // 2]
     test_set = [(p, 0) for p in pure_imgs] + [(p, 1) for p in adulterated_imgs]
+    if not test_set:
+        print("  [WARN] No held-out test samples available, skipping robustness test.")
+        return {}
 
     perturbations = {
         "Clean Baseline": lambda im: im,
@@ -221,13 +185,12 @@ def run_robustness_stress_test(clf: TFLiteClassifier, n_samples: int = 50) -> di
         conf_list = []
         gate_ok = 0
         for p, label in test_set:
-            with Image.open(p) as pil_img:
-                pil_img = pil_img.convert("RGB").resize((IMG_SIZE, IMG_SIZE))
-                transformed = perturb_fn(pil_img)
-                arr = np.array(transformed, dtype=np.float32)
+            pil_img = load_and_center_crop(p)
+            transformed = perturb_fn(pil_img)
+            arr = np.array(transformed, dtype=np.float32)
 
-            rr, tv = compute_rejection_gates(arr)
-            if rr >= RED_RATIO_MIN and tv >= TEXTURE_VARIANCE_MIN:
+            _, _, _, passed = compute_app_gates(arr)
+            if passed:
                 gate_ok += 1
 
             probs = clf.predict(arr)
@@ -278,10 +241,10 @@ def run_ood_negative_test(clf: TFLiteClassifier) -> dict:
     total_rejected = 0
 
     for name, arr in synthetic_negatives.items():
-        rr, tv = compute_rejection_gates(arr)
+        rr, tv, sharp, passed_gates = compute_app_gates(arr)
         passed_color = rr >= RED_RATIO_MIN
         passed_texture = tv >= TEXTURE_VARIANCE_MIN
-        passed_gates = passed_color and passed_texture
+        passed_sharpness = sharp >= SHARPNESS_MIN
 
         probs = clf.predict(arr)
         pred = int(np.argmax(probs))
@@ -298,10 +261,18 @@ def run_ood_negative_test(clf: TFLiteClassifier) -> dict:
             "passed_color_gate": passed_color,
             "texture_variance": round(tv, 2),
             "passed_texture_gate": passed_texture,
+            "sharpness_score": round(sharp, 2),
+            "passed_sharpness_gate": passed_sharpness,
             "raw_model_pred": "pure" if pred == 0 else "adulterated",
             "model_confidence": round(conf, 4),
             "safely_rejected_by_app": is_safely_blocked,
-            "rejection_reason": "Failed Red Ratio" if not passed_color else ("Failed Texture Variance" if not passed_texture else ("Inconclusive Conf" if not conclusive else "None")),
+            "rejection_reason": (
+                "Failed Red Ratio" if not passed_color
+                else "Failed Texture Variance" if not passed_texture
+                else "Failed Sharpness" if not passed_sharpness
+                else "Inconclusive Conf" if not conclusive
+                else "None"
+            ),
         }
         print(f"  [{name[:38]:38s}] RedRatio: {rr*100:4.1f}% | Var: {tv:6.1f} | Blocked: {'YES (Safe)' if is_safely_blocked else 'NO (Passes)'} ({results[name]['rejection_reason']})")
 

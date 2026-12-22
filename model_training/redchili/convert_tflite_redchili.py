@@ -42,17 +42,22 @@ def write_labels_json(dest: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=str(OUTPUTS_DIR / "checkpoints" / "best_phase2.keras"))
+    ap.add_argument("--model", default=str(OUTPUTS_DIR / "redchili_model.keras"))
     args = ap.parse_args()
+
+    model_path = Path(args.model)
+    if not model_path.exists():
+        raise SystemExit(f"[convert_redchili] Model not found at {model_path}. Run train_redchili.py first.")
 
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
     APP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-    model = tf.keras.models.load_model(args.model)
-    print(f"[convert_redchili] Loaded {args.model}")
+    model = tf.keras.models.load_model(model_path, compile=False)
+    print(f"[convert_redchili] Loaded {model_path}")
 
     conv16 = tf.lite.TFLiteConverter.from_keras_model(model)
     conv16.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv16.target_spec.supported_types = [tf.float16]
     tflite_bytes = conv16.convert()
     f16_path = OUTPUTS_DIR / "redchili_float16.tflite"
     f16_path.write_bytes(tflite_bytes)

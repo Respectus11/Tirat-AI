@@ -129,7 +129,8 @@ def make_augmenter(strong: bool = False):
 
 def _load_and_preprocess(path: tf.Tensor) -> tf.Tensor:
     img_bytes = tf.io.read_file(path)
-    img = tf.image.decode_jpeg(img_bytes, channels=3)
+    img = tf.io.decode_image(img_bytes, channels=3, expand_animations=False)
+    img.set_shape([None, None, 3])
     img = _resize_short_side(img)
     img = _crop_center_224(img)
     return tf.cast(img, tf.float32)
@@ -160,21 +161,24 @@ def make_dataset(paths, cls_labels, pct_labels, *, augment=False, shuffle=False,
          np.asarray(pct_labels, dtype=np.int32))
     )
 
-    def _map(path, cls, pct):
+    def _decode_map(path, cls, pct):
         img = _load_and_preprocess(path)
-        if augment:
-            img = make_augmenter()(img)
         return img, {"verdict": cls, "pct_bins": pct}
 
-    ds = ds.map(_map, num_parallel_calls=AUTOTUNE)
+    ds = ds.map(_decode_map, num_parallel_calls=AUTOTUNE)
 
     if cache:
-        # In-memory caching AFTER decode+augment? No — cache() here caches the raw
-        # decoded tensors before shuffling; augmentation runs per-epoch afterwards,
-        # so each epoch sees fresh random crops/jitter while decode cost is paid once.
+        # Cache decoded, resized, center-cropped tensors BEFORE shuffling and
+        # augmentation so each epoch sees fresh random augmentations.
         ds = ds.cache()
     if shuffle:
         ds = ds.shuffle(1024, seed=SEED, reshuffle_each_iteration=True)
+    if augment:
+        aug_fn = make_augmenter()
+        ds = ds.map(
+            lambda img, targets: (aug_fn(img), targets),
+            num_parallel_calls=AUTOTUNE,
+        )
     ds = ds.batch(batch_size).prefetch(AUTOTUNE)
     return ds
 
@@ -192,61 +196,60 @@ def build_file_lists(data_dir: Path | None = None):
         )
 
     missing_pct = 0
+    adulterated_total = 0
     for dir_name, cls_idx in zip(CLASS_DIRS, range(len(CLASS_DIRS))):
         folder = data_dir / dir_name
+        if not folder.exists():
+            raise SystemExit(f"[!] Folder '{folder}' is empty or missing.")
         files = sorted(
             p for p in folder.rglob("*")
             if p.suffix.lower() in {".jpg", ".jpeg", ".png"} and not p.name.startswith(".")
         )
         if not files:
             raise SystemExit(f"[!] Folder '{folder}' is empty or missing.")
-        bin_counts = Counter()
         for p in files:
-            b = extract_pct_bin(p.name)
-            bin_counts[b] += 1
+            # Pure samples (cls_idx == 0) have no adulteration %; keep -1 so the
+            # pct_bins head masks them out instead of training on fabricated labels.
+            b = -1 if cls_idx == 0 else extract_pct_bin(p.name)
+            if cls_idx > 0:
+                adulterated_total += 1
+                if b < 0:
+                    missing_pct += 1
             paths.append(str(p))
             cls_labels.append(cls_idx)
             pct_labels.append(b)
-        n_fallback = sum(bin_counts[-1:])
-        missing_pct += n_fallback
-
-    # apply fallbacks
-    by_cls_med = {}
-    for idx, d in enumerate(CLASS_DIRS):
-        bins = [b for c, b in zip(cls_labels, pct_labels) if c == idx and b >= 0]
-        by_cls_med[idx] = PCT_BINS.index(int(np.median(bins))) if bins else 3  # default ~25%
-    pct_labels_final = []
-    for cls, b in zip(cls_labels, pct_labels):
-        pct_labels_final.append(b if b >= 0 else by_cls_med[cls])
 
     total = len(paths)
     print(f"[data_prep] Found {total} images across {len(CLASS_DIRS)} classes.")
-    print(f"[data_prep] Files WITHOUT parseable % level: {missing_pct} "
-          f"({100.0 * missing_pct / total:.1f}%) — given weak class-median bin labels.")
-    if missing_pct / total > 0.30:
-        print("[!] WARNING: >30% of filenames lack a level tag. Fix PCT_PATTERN "
-              "in data_prep.py before trusting the percentage head.")
+    if adulterated_total > 0:
+        print(f"[data_prep] Adulterated files WITHOUT parseable % level: {missing_pct} "
+              f"({100.0 * missing_pct / adulterated_total:.1f}%) — masked out of pct_bins loss.")
+        if missing_pct / adulterated_total > 0.30:
+            print("[!] WARNING: >30% of adulterated filenames lack a level tag. Fix PCT_PATTERN "
+                  "in data_prep.py before trusting the percentage head.")
 
-    # Stratified split keeps every (class x pct-bin) cell proportionally represented.
-    # With ~5000 images and 7 bins this matters: a naive shuffle could leave a whole
-    # bin absent from val/test, making those metrics meaningless.
+    # Stratified split keeps every (class x pct-bin) cell proportionally represented
+    # when each stratum has at least 2 samples; otherwise fall back to class stratification.
     indices = np.arange(total)
+    strata = [f"{c}_{b}" for c, b in zip(cls_labels, pct_labels)]
+    if min(Counter(strata).values()) < 2:
+        strata = cls_labels
     train_idx, hold_idx = train_test_split(
-        indices, train_size=TRAIN_FRAC, random_state=SEED,
-        stratify=[f"{c}_{max(b,0)}" for c, b in zip(cls_labels, pct_labels_final)],
+        indices, train_size=TRAIN_FRAC, random_state=SEED, stratify=strata,
     )
     rel_val = VAL_FRAC / (VAL_FRAC + (1 - TRAIN_FRAC - VAL_FRAC))  # 0.5
+    hold_strata = [strata[i] for i in hold_idx]
+    if min(Counter(hold_strata).values()) < 2:
+        hold_strata = [cls_labels[i] for i in hold_idx]
     val_idx, test_idx = train_test_split(
-        hold_idx, train_size=rel_val, random_state=SEED,
-        stratify=[f"{c}_{max(b,0)}" for c, b in
-                  [(cls_labels[i], pct_labels_final[i]) for i in hold_idx]],
+        hold_idx, train_size=rel_val, random_state=SEED, stratify=hold_strata,
     )
 
     def take(idxs):
         return (
             [paths[i] for i in idxs],
             [cls_labels[i] for i in idxs],
-            [pct_labels_final[i] for i in idxs],
+            [pct_labels[i] for i in idxs],
         )
 
     splits = {
@@ -258,7 +261,6 @@ def build_file_lists(data_dir: Path | None = None):
         "total": total,
         "per_class": {CLASS_DIRS[i]: cls_labels.count(i) for i in range(len(CLASS_DIRS))},
         "missing_pct_tags": missing_pct,
-        "fallback_bins_by_class": {CLASS_DIRS[i]: PCT_BINS[by_cls_med[i]] for i in range(len(CLASS_DIRS))},
         "sizes": {k: len(v[0]) for k, v in splits.items()},
     }
     return splits, stats

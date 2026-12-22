@@ -65,7 +65,8 @@ def _crop_center_224(img: tf.Tensor) -> tf.Tensor:
 
 def _load_and_preprocess(path: tf.Tensor) -> tf.Tensor:
     img_bytes = tf.io.read_file(path)
-    img = tf.image.decode_jpeg(img_bytes, channels=3)
+    img = tf.io.decode_image(img_bytes, channels=3, expand_animations=False)
+    img.set_shape([None, None, 3])
     img = _resize_short_side(img)
     img = _crop_center_224(img)
     return tf.cast(img, tf.float32)
@@ -117,19 +118,21 @@ def make_dataset(paths, cls_labels, *, augment=False, shuffle=False,
         (np.asarray(paths), np.asarray(cls_labels, dtype=np.int32))
     )
 
-    aug_fn = make_augmenter() if augment else None
-
-    def _map(path, cls):
+    def _decode_map(path, cls):
         img = _load_and_preprocess(path)
-        if aug_fn is not None:
-            img = aug_fn(img)
         return img, cls
 
-    ds = ds.map(_map, num_parallel_calls=AUTOTUNE)
+    ds = ds.map(_decode_map, num_parallel_calls=AUTOTUNE)
     if cache:
         ds = ds.cache()
     if shuffle:
         ds = ds.shuffle(1024, seed=SEED, reshuffle_each_iteration=True)
+    if augment:
+        aug_fn = make_augmenter()
+        ds = ds.map(
+            lambda img, cls: (aug_fn(img), cls),
+            num_parallel_calls=AUTOTUNE,
+        )
     ds = ds.batch(batch_size).prefetch(AUTOTUNE)
     return ds
 

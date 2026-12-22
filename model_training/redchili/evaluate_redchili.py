@@ -37,8 +37,12 @@ def main() -> None:
     ap.add_argument("--model", default=str(OUTPUTS_DIR / "redchili_model.keras"))
     args = ap.parse_args()
 
+    model_path = Path(args.model)
+    if not model_path.exists():
+        raise SystemExit(f"[evaluate_redchili] Model not found at {model_path}. Run train_redchili.py first.")
+
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    model = tf.keras.models.load_model(args.model)
+    model = tf.keras.models.load_model(model_path, compile=False)
 
     datasets, _, _ = get_datasets_redchili(cache=True)
     test_ds = datasets["test"]

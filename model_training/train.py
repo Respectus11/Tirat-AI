@@ -31,12 +31,34 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402  (matplotlib import after Agg)
 import tensorflow as tf  # noqa: E402
 
-from data_prep import OUTPUTS_DIR, PCT_BINS, CLASS_NAMES, get_datasets  # noqa: E402
+from data_prep import OUTPUTS_DIR, PCT_BINS, CLASS_NAMES, SEED, get_datasets  # noqa: E402
 
 INPUT_SIZE = 224
 HEAD_UNITS = 128        # shared trunk width before both heads
 DROPOUT = 0.3
 PCT_LOSS_WEIGHT = 0.5   # pct head is secondary info; don't let it fight the verdict head
+
+
+@tf.keras.utils.register_keras_serializable(package="tirat")
+def masked_pct_loss(y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
+    """Sparse categorical cross-entropy ignoring -1 (pure/untagged) labels."""
+    y_flat = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+    mask = tf.cast(y_flat >= 0, tf.float32)
+    safe_y = tf.maximum(y_flat, 0)
+    per_sample = tf.keras.losses.sparse_categorical_crossentropy(safe_y, y_pred)
+    denom = tf.maximum(tf.reduce_sum(mask), 1.0)
+    return tf.reduce_sum(per_sample * mask) / denom
+
+
+@tf.keras.utils.register_keras_serializable(package="tirat")
+def masked_pct_accuracy(y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
+    """Accuracy over labeled adulteration-% samples only (y_true >= 0)."""
+    y_flat = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+    mask = tf.cast(y_flat >= 0, tf.float32)
+    preds = tf.cast(tf.argmax(y_pred, axis=-1), tf.int32)
+    matches = tf.cast(tf.equal(tf.maximum(y_flat, 0), preds), tf.float32)
+    denom = tf.maximum(tf.reduce_sum(mask), 1.0)
+    return tf.reduce_sum(matches * mask) / denom
 
 
 def build_model() -> tf.keras.Model:
@@ -75,10 +97,10 @@ def build_model() -> tf.keras.Model:
         optimizer=tf.keras.optimizers.Adam(1e-3),
         loss={
             "verdict": "sparse_categorical_crossentropy",
-            "pct_bins": "sparse_categorical_crossentropy",
+            "pct_bins": masked_pct_loss,
         },
         loss_weights={"verdict": 1.0, "pct_bins": PCT_LOSS_WEIGHT},
-        metrics={"verdict": ["accuracy"], "pct_bins": ["accuracy"]},
+        metrics={"verdict": ["accuracy"], "pct_bins": [masked_pct_accuracy]},
     )
     return model
 
@@ -93,8 +115,13 @@ def unfreeze_top(model: tf.keras.Model, n_layers: int = 40) -> None:
         so BN layers stay frozen even where convs unfreeze — standard practice for
         small datasets.
     """
-    model.get_layer("mobilenetv3small").trainable = True
-    backbone = model.get_layer("mobilenetv3small")
+    backbone = next(
+        (l for l in model.layers if isinstance(l, tf.keras.Model) and "mobilenet" in l.name.lower()),
+        None,
+    )
+    if backbone is None:
+        raise ValueError("Could not locate MobileNetV3Small backbone layer in model")
+    backbone.trainable = True
     for layer in backbone.layers[:-n_layers]:
         layer.trainable = False
     for layer in backbone.layers[-n_layers:]:
@@ -107,19 +134,18 @@ def unfreeze_top(model: tf.keras.Model, n_layers: int = 40) -> None:
 def plot_curves(history: dict, out_path: Path) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
 
-    for key in ("accuracy", "val_accuracy"):
-        axes[0].plot(history[key], label=key, marker=".")
+    for key in ("verdict_accuracy", "val_verdict_accuracy"):
+        if key in history:
+            axes[0].plot(history[key], label=key, marker=".")
     axes[0].set_title("Verdict accuracy")
     axes[0].set_xlabel("epoch")
     axes[0].legend()
     axes[0].grid(alpha=0.3)
 
-    total_loss = [a + PCT_LOSS_WEIGHT * b for a, b in
-                  zip(history["loss"], history["pct_bins_loss"])]
-    total_val_loss = [a + PCT_LOSS_WEIGHT * b for a, b in
-                      zip(history["val_loss"], history["val_pct_bins_loss"])]
-    axes[1].plot(total_loss, label="train (weighted total)", marker=".")
-    axes[1].plot(total_val_loss, label="val (weighted total)", marker=".")
+    if "loss" in history:
+        axes[1].plot(history["loss"], label="train (weighted total)", marker=".")
+    if "val_loss" in history:
+        axes[1].plot(history["val_loss"], label="val (weighted total)", marker=".")
     axes[1].set_title("Loss")
     axes[1].set_xlabel("epoch")
     axes[1].legend()
@@ -136,6 +162,7 @@ def main() -> None:
     ap.add_argument("--epochs-ft", type=int, default=20, help="max epochs, phase 2")
     args = ap.parse_args()
 
+    tf.keras.utils.set_random_seed(SEED)
     OUTPUTS_DIR.mkdir(exist_ok=True)
     ckpt_dir = OUTPUTS_DIR / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
@@ -172,9 +199,9 @@ def main() -> None:
     model.compile(
         optimizer=tf.keras.optimizers.Adam(1e-5),   # tiny LR: don't wreck pretrained weights
         loss={"verdict": "sparse_categorical_crossentropy",
-              "pct_bins": "sparse_categorical_crossentropy"},
+              "pct_bins": masked_pct_loss},
         loss_weights={"verdict": 1.0, "pct_bins": PCT_LOSS_WEIGHT},
-        metrics={"verdict": ["accuracy"], "pct_bins": ["accuracy"]},
+        metrics={"verdict": ["accuracy"], "pct_bins": [masked_pct_accuracy]},
     )
     cbs2 = [
         tf.keras.callbacks.EarlyStopping(patience=4, **es_kwargs),
@@ -198,12 +225,17 @@ def main() -> None:
     model.save(final_path)
 
     best_val_acc = max(merged["val_verdict_accuracy"])
+    pct_acc_key = (
+        "val_pct_bins_masked_pct_accuracy"
+        if "val_pct_bins_masked_pct_accuracy" in merged
+        else "val_pct_bins_accuracy"
+    )
     summary = {
         "classes": class_names,
         "pct_bins": pct_bins,
         "input": {"size": INPUT_SIZE, "dtype": "float32", "range": "0..255 (normalized inside graph)"},
         "best_val_verdict_accuracy": round(float(best_val_acc), 4),
-        "final_val_pct_accuracy": round(float(merged["val_pct_bins_accuracy"][-1]), 4),
+        "final_val_pct_accuracy": round(float(merged[pct_acc_key][-1]), 4),
         "epochs_phase1": len(h1.history["loss"]),
         "epochs_phase2": len(h2.history["loss"]),
         "dataset_sizes": stats["sizes"],

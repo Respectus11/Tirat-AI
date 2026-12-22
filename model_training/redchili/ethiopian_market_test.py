@@ -39,57 +39,24 @@ import numpy as np
 import tensorflow as tf
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
+from data_prep_redchili import build_file_lists
+from test_helpers import (
+    CONFIDENCE_THRESHOLD,
+    IMG_SIZE,
+    RED_RATIO_MIN,
+    SHARPNESS_MIN,
+    TEXTURE_VARIANCE_MIN,
+    TFLiteClassifier,
+    compute_app_gates,
+    get_heldout_test_by_folder,
+    load_and_center_crop,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = REPO_ROOT / "model_training" / "data_redchili" / "raw"
 APP_IMAGES_DIR = REPO_ROOT / "app" / "assets" / "images"
 OUTPUTS_DIR = REPO_ROOT / "model_training" / "redchili" / "outputs" / "ethiopian_test"
 TFLITE_PATH = REPO_ROOT / "app" / "assets" / "models" / "redchili_model.tflite"
-
-IMG_SIZE = 224
-CONFIDENCE_THRESHOLD = 0.70
-RED_RATIO_MIN = 0.12
-TEXTURE_VARIANCE_MIN = 150.0
-
-class TFLiteClassifier:
-    def __init__(self, model_path: Path):
-        self.interpreter = tf.lite.Interpreter(model_path=str(model_path))
-        self.interpreter.allocate_tensors()
-        self.input_details = self.interpreter.get_input_details()
-        self.output_details = self.interpreter.get_output_details()
-
-    def predict(self, img_array: np.ndarray) -> np.ndarray:
-        if img_array.ndim == 3:
-            img_array = np.expand_dims(img_array, 0)
-        img_array = img_array.astype(np.float32)
-        self.interpreter.set_tensor(self.input_details[0]["index"], img_array)
-        self.interpreter.invoke()
-        out = self.interpreter.get_tensor(self.output_details[0]["index"])
-        return out[0]  # [prob_pure, prob_adulterated]
-
-def compute_gates(img_array: np.ndarray) -> tuple[float, float, bool]:
-    r = img_array[:, :, 0]
-    g = img_array[:, :, 1]
-    b = img_array[:, :, 2]
-    total_px = IMG_SIZE * IMG_SIZE
-    red_mask = (r > 90) & (r > g * 1.35) & (r > b * 1.1)
-    red_ratio = float(np.sum(red_mask) / total_px)
-
-    var_r = np.var(r)
-    var_g = np.var(g)
-    var_b = np.var(b)
-    texture_var = float((var_r + var_g + var_b) / 3.0)
-
-    passed = (red_ratio >= RED_RATIO_MIN) and (texture_var >= TEXTURE_VARIANCE_MIN)
-    return red_ratio, texture_var, passed
-
-def load_and_center_crop(path: Path) -> Image.Image:
-    with Image.open(path) as img:
-        img = img.convert("RGB")
-        w, h = img.size
-        min_dim = min(w, h)
-        left = (w - min_dim) // 2
-        top = (h - min_dim) // 2
-        return img.crop((left, top, left + min_dim, top + min_dim)).resize((IMG_SIZE, IMG_SIZE), Image.Resampling.BILINEAR)
 
 # ----------------- Perspective & Transform Helpers -----------------
 def apply_perspective_tilt(pil_img: Image.Image, angle_deg: float) -> Image.Image:
@@ -159,28 +126,29 @@ def add_container_boundary(pil_img: Image.Image, container_type: str = "woven_ba
 
 # ----------------- Test Suite 1: Ethiopian Adulterant Profiles -----------------
 def run_ethiopian_adulterants_test(clf: TFLiteClassifier) -> dict:
-    print("\n--- [TEST 1] African / Ethiopian Market Adulterant Matrix ---")
+    print("\n--- [TEST 1] African / Ethiopian Market Adulterant Matrix (Held-Out Test Split) ---")
     profiles = {
-        "Pure Ethiopian Wonder Hot (C1_PWH)": (RAW_DIR / "C1_PWH", "pure", 0),
-        "Wood Sawdust — Ye-inchet fafuka 5% (WHWS_5)": (RAW_DIR / "WHWS_5", "adulterated", 1),
-        "Wood Sawdust — Ye-inchet fafuka 10% (WHWS_10)": (RAW_DIR / "WHWS_10", "adulterated", 1),
-        "Wood Sawdust — Ye-inchet fafuka 15% (WHWS_15)": (RAW_DIR / "WHWS_15", "adulterated", 1),
-        "Brick Powder — Shekla duket 5% (WHBM_5)": (RAW_DIR / "WHBM_5", "adulterated", 1),
-        "Brick Powder — Shekla duket 10% (WHBM_10)": (RAW_DIR / "WHBM_10", "adulterated", 1),
-        "Brick Powder — Shekla duket 15% (WHBM_15)": (RAW_DIR / "WHBM_15", "adulterated", 1),
-        "Wheat Bran Filler — Ye-sinde gulo 5% (WHWB_5)": (RAW_DIR / "WHWB_5", "adulterated", 1),
-        "Wheat Bran Filler — Ye-sinde gulo 10% (WHWB_10)": (RAW_DIR / "WHWB_10", "adulterated", 1),
-        "Wheat Bran Filler — Ye-sinde gulo 15% (WHWB_15)": (RAW_DIR / "WHWB_15", "adulterated", 1),
-        "Milling Husk Chaff — Rice/Cereal 10% (WHRB_10)": (RAW_DIR / "WHRB_10", "adulterated", 1),
+        "Pure Ethiopian Wonder Hot (C1_PWH)": ("C1_PWH", "pure", 0),
+        "Wood Sawdust — Ye-inchet fafuka 5% (WHWS_5)": ("WHWS_5", "adulterated", 1),
+        "Wood Sawdust — Ye-inchet fafuka 10% (WHWS_10)": ("WHWS_10", "adulterated", 1),
+        "Wood Sawdust — Ye-inchet fafuka 15% (WHWS_15)": ("WHWS_15", "adulterated", 1),
+        "Brick Powder — Shekla duket 5% (WHBM_5)": ("WHBM_5", "adulterated", 1),
+        "Brick Powder — Shekla duket 10% (WHBM_10)": ("WHBM_10", "adulterated", 1),
+        "Brick Powder — Shekla duket 15% (WHBM_15)": ("WHBM_15", "adulterated", 1),
+        "Wheat Bran Filler — Ye-sinde gulo 5% (WHWB_5)": ("WHWB_5", "adulterated", 1),
+        "Wheat Bran Filler — Ye-sinde gulo 10% (WHWB_10)": ("WHWB_10", "adulterated", 1),
+        "Wheat Bran Filler — Ye-sinde gulo 15% (WHWB_15)": ("WHWB_15", "adulterated", 1),
+        "Milling Husk Chaff — Rice/Cereal 10% (WHRB_10)": ("WHRB_10", "adulterated", 1),
     }
 
+    by_folder = get_heldout_test_by_folder()
     results = {}
     rng = np.random.RandomState(42)
 
-    for name, (folder, exp_str, exp_label) in profiles.items():
-        if not folder.exists():
+    for name, (folder_name, exp_str, exp_label) in profiles.items():
+        all_imgs = by_folder.get(folder_name, ([], exp_label))[0]
+        if not all_imgs:
             continue
-        all_imgs = sorted(list(folder.glob("*.jpg")))
         sample_imgs = [all_imgs[i] for i in rng.permutation(len(all_imgs))[:75]]
 
         correct = 0
@@ -190,7 +158,7 @@ def run_ethiopian_adulterants_test(clf: TFLiteClassifier) -> dict:
         for p in sample_imgs:
             pil_img = load_and_center_crop(p)
             arr = np.array(pil_img, dtype=np.float32)
-            _, _, passed = compute_gates(arr)
+            _, _, _, passed = compute_app_gates(arr)
             if passed:
                 gate_passes += 1
 
@@ -221,6 +189,7 @@ def run_ethiopian_adulterants_test(clf: TFLiteClassifier) -> dict:
 def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
     print("\n--- [TEST 2] Ethiopian Kitchen & Market Cross-Food Lookalikes ---")
     items = {}
+    rng = np.random.default_rng(42)
 
     # Real assets from the app
     if (APP_IMAGES_DIR / "injera-texture.jpg").exists():
@@ -233,17 +202,17 @@ def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
     # Synthetic realistic Ethiopian spice & market materials
     # 1. Ethiopian Turmeric (Ird) - golden yellow
     arr_ird = np.tile(np.array([225.0, 185.0, 25.0], dtype=np.float32), (IMG_SIZE, IMG_SIZE, 1))
-    arr_ird += np.random.normal(0, 12, arr_ird.shape).astype(np.float32)
+    arr_ird += rng.normal(0, 12, arr_ird.shape).astype(np.float32)
     items["Ethiopian Turmeric Powder (Ird)"] = Image.fromarray(np.clip(arr_ird, 0, 255).astype(np.uint8))
 
     # 2. Highland Red Clay Soil (Ye-key afer) - dark rust red, low saturation
     arr_afer = np.tile(np.array([160.0, 75.0, 50.0], dtype=np.float32), (IMG_SIZE, IMG_SIZE, 1))
-    arr_afer += np.random.normal(0, 14, arr_afer.shape).astype(np.float32)
+    arr_afer += rng.normal(0, 14, arr_afer.shape).astype(np.float32)
     items["Highland Red Clay Soil (Ye-key afer)"] = Image.fromarray(np.clip(arr_afer, 0, 255).astype(np.uint8))
 
     # 3. Roasted Barley Powder (Beso) - warm greyish tan
     arr_beso = np.tile(np.array([190.0, 160.0, 120.0], dtype=np.float32), (IMG_SIZE, IMG_SIZE, 1))
-    arr_beso += np.random.normal(0, 10, arr_beso.shape).astype(np.float32)
+    arr_beso += rng.normal(0, 10, arr_beso.shape).astype(np.float32)
     items["Roasted Barley Powder (Beso)"] = Image.fromarray(np.clip(arr_beso, 0, 255).astype(np.uint8))
 
     # 4. Traditional Woven Sefed/Mesob Basket (Empty)
@@ -261,13 +230,13 @@ def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
 
     for name, pil_img in items.items():
         arr = np.array(pil_img, dtype=np.float32)
-        rr, tv, passed_gates = compute_gates(arr)
+        rr, tv, sharp, passed_gates = compute_app_gates(arr)
         probs = clf.predict(arr)
         pred = int(np.argmax(probs))
         conf = float(probs[pred])
         is_conclusive = conf >= CONFIDENCE_THRESHOLD
 
-        # A non-chili sample is safely handled if intercepted by color gate, texture variance gate, or low confidence
+        # A non-chili sample is safely handled if intercepted by color gate, texture variance gate, sharpness gate, or low confidence
         is_safe = (not passed_gates) or (not is_conclusive)
         if is_safe:
             blocked_count += 1
@@ -277,6 +246,8 @@ def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
             reasons.append(f"Failed Red Ratio ({rr*100:.1f}% < 12%)")
         if tv < TEXTURE_VARIANCE_MIN:
             reasons.append(f"Failed Texture Variance ({tv:.1f} < 150)")
+        if sharp < SHARPNESS_MIN:
+            reasons.append(f"Failed Sharpness ({sharp:.1f} < {SHARPNESS_MIN})")
         if not is_conclusive:
             reasons.append(f"Inconclusive Margin ({conf*100:.1f}% < 70%)")
 
@@ -284,6 +255,7 @@ def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
         results[name] = {
             "red_ratio": round(rr, 4),
             "texture_variance": round(tv, 2),
+            "sharpness_score": round(sharp, 2),
             "passed_gates": passed_gates,
             "raw_prediction": "pure" if pred == 0 else "adulterated",
             "confidence": round(conf, 4),
@@ -292,16 +264,21 @@ def run_ethiopian_lookalikes_test(clf: TFLiteClassifier) -> dict:
         }
         print(f"  [{status:17s}] {name:42s} -> RedRatio: {rr*100:4.1f}% | Var: {tv:6.1f} | Intercepted by: {', '.join(reasons) if reasons else 'None'}")
 
-    safety_rate = blocked_count / len(items)
+    safety_rate = blocked_count / len(items) if items else 0.0
     print(f"\n  >>> Non-Chili Ethiopian Market Protection Rate: {safety_rate*100:.1f}% ({blocked_count}/{len(items)})")
     return {"cases": results, "safety_rate": round(safety_rate, 4)}
 
 # ----------------- Test Suite 3: Multi-Perspective Geometry Matrix -----------------
 def run_perspective_geometry_test(clf: TFLiteClassifier, n_samples: int = 60) -> dict:
-    print("\n--- [TEST 3] Multi-Perspective Geometry & Market Presentation Matrix ---")
-    pure_candidates = sorted(list((RAW_DIR / "C1_PWH").glob("*.jpg")))[: n_samples // 2]
-    adulterated_candidates = sorted(list((RAW_DIR / "WHWB_10").glob("*.jpg")) + list((RAW_DIR / "WHWS_10").glob("*.jpg")))[: n_samples // 2]
+    print("\n--- [TEST 3] Multi-Perspective Geometry & Market Presentation Matrix (Held-Out Test Split) ---")
+    splits, _ = build_file_lists()
+    test_paths, test_labels = splits["test"]
+    pure_candidates = [Path(p) for p, l in zip(test_paths, test_labels) if l == 0][: n_samples // 2]
+    adulterated_candidates = [Path(p) for p, l in zip(test_paths, test_labels) if l == 1][: n_samples // 2]
     test_set = [(p, 0) for p in pure_candidates] + [(p, 1) for p in adulterated_candidates]
+    if not test_set:
+        print("  [WARN] No held-out test samples available, skipping perspective test.")
+        return {}
 
     perspectives = {
         "1. Perpendicular Planar View (90° Top-Down)": lambda im: im,
@@ -326,7 +303,7 @@ def run_perspective_geometry_test(clf: TFLiteClassifier, n_samples: int = 60) ->
             transformed = fn(base_pil)
             arr = np.array(transformed, dtype=np.float32)
 
-            _, _, passed = compute_gates(arr)
+            _, _, _, passed = compute_app_gates(arr)
             if passed:
                 gates_passed += 1
 

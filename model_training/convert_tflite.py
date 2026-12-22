@@ -64,10 +64,14 @@ def main() -> None:
                     help="skip int8 export when no dataset is present")
     args = ap.parse_args()
 
+    model_path = Path(args.model)
+    if not model_path.exists():
+        raise SystemExit(f"[convert] Model not found at {model_path}. Run train.py first.")
+
     OUTPUTS_DIR.mkdir(exist_ok=True)
     APP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-    model = tf.keras.models.load_model(args.model)
+    model = tf.keras.models.load_model(model_path, compile=False)
     print(f"[convert] Loaded {args.model}")
 
     # ---------------- float16 (ships to the app) ----------------

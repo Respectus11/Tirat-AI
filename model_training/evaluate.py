@@ -79,8 +79,12 @@ def main() -> None:
     ap.add_argument("--model", default=str(OUTPUTS_DIR / "tirat_model.keras"))
     args = ap.parse_args()
 
+    model_path = Path(args.model)
+    if not model_path.exists():
+        raise SystemExit(f"[evaluate] Model not found at {model_path}. Run train.py first.")
+
     OUTPUTS_DIR.mkdir(exist_ok=True)
-    model = tf.keras.models.load_model(args.model)
+    model = tf.keras.models.load_model(model_path, compile=False)
 
     datasets, _, _, _ = get_datasets(cache=True)
     test_ds = datasets["test"]
@@ -138,7 +142,7 @@ def main() -> None:
     from data_prep import build_file_lists
     file_splits, _ = build_file_lists()
     stressed_ds = make_dataset(*file_splits["test"], augment=False,
-                               shuffle=False).unbatch().map(
+                               shuffle=False, cache=False).unbatch().map(
         lambda img, t: (stress(img), t)).batch(32).prefetch(tf.data.AUTOTUNE)
 
     y_cls_s, y_bin_s, vp_s, _ = collect_predictions(model, stressed_ds)

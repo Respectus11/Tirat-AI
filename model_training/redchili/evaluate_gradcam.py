@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import tensorflow as tf  # noqa: E402
 
-from data_prep_redchili import CLASS_NAMES, IMG_SIZE, OUTPUTS_DIR, build_file_lists  # noqa: E402
+from data_prep_redchili import CLASS_NAMES, IMG_SIZE, OUTPUTS_DIR, _load_and_preprocess, build_file_lists  # noqa: E402
 
 GRADCAM_DIR = OUTPUTS_DIR / "gradcam"
 
@@ -56,13 +56,20 @@ def get_gradcam_heatmap(
                     break
 
     # Construct gradient model
+    has_multiscale = "gap_intermediate" in [l.name for l in model.layers]
     if backbone is not None:
         target_conv_layer = backbone.get_layer(conv_layer_name)
-        # Create sub-model mapping backbone input to [target_conv_output, backbone_output]
-        grad_submodel = tf.keras.Model(
-            inputs=backbone.input,
-            outputs=[target_conv_layer.output, backbone.output]
-        )
+        outputs = [target_conv_layer.output, backbone.output]
+        if has_multiscale:
+            inter_layer = None
+            for layer in backbone.layers:
+                if any(n in layer.name for n in ("expanded_conv_4/Add", "expanded_conv_5/Add", "expanded_conv_4/project")):
+                    inter_layer = layer
+                    break
+            if inter_layer is None:
+                inter_layer = backbone.layers[len(backbone.layers) // 2]
+            outputs.append(inter_layer.output)
+        grad_submodel = tf.keras.Model(inputs=backbone.input, outputs=outputs)
     else:
         target_conv_layer = model.get_layer(conv_layer_name)
         grad_submodel = tf.keras.Model(
@@ -76,14 +83,19 @@ def get_gradcam_heatmap(
             # Rescale input
             inputs = tf.cast(img_array, tf.float32)
             rescaled = tf.keras.layers.Rescaling(1.0 / 127.5, offset=-1.0)(inputs)
-            conv_outputs, backbone_outputs = grad_submodel(rescaled)
-            
+            sub_outs = grad_submodel(rescaled)
+            if has_multiscale:
+                conv_outputs, backbone_outputs, inter_outputs = sub_outs
+            else:
+                conv_outputs, backbone_outputs = sub_outs
+                inter_outputs = None
+
             # Route through remaining heads
             tape.watch(conv_outputs)
             # Find gap and dense layers in main model
             x = model.get_layer("gap_final")(backbone_outputs) if "gap_final" in [l.name for l in model.layers] else model.get_layer("gap")(backbone_outputs)
-            if "gap_intermediate" in [l.name for l in model.layers]:
-                inter_gap = model.get_layer("gap_intermediate")(conv_outputs)
+            if has_multiscale and inter_outputs is not None:
+                inter_gap = model.get_layer("gap_intermediate")(inter_outputs)
                 x = model.get_layer("multiscale_fusion")([inter_gap, x])
             if "dropout" in [l.name for l in model.layers]:
                 x = model.get_layer("dropout")(x, training=False)
@@ -155,9 +167,7 @@ def run_gradcam_audit(model_path: Path, n_samples_per_class: int = 4) -> None:
         axes = np.expand_dims(axes, 0)
 
     for i, (img_path, true_label) in enumerate(selected):
-        raw_bytes = tf.io.read_file(img_path)
-        img = tf.image.decode_jpeg(raw_bytes, channels=3)
-        img = tf.image.resize(img, [IMG_SIZE, IMG_SIZE]).numpy()
+        img = _load_and_preprocess(tf.constant(img_path)).numpy()
 
         input_tensor = np.expand_dims(img, 0)
         preds = model.predict(input_tensor, verbose=0)[0]

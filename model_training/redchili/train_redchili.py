@@ -21,7 +21,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import tensorflow as tf  # noqa: E402
 
-from data_prep_redchili import OUTPUTS_DIR, CLASS_NAMES, get_datasets_redchili  # noqa: E402
+from data_prep_redchili import OUTPUTS_DIR, CLASS_NAMES, SEED, get_datasets_redchili  # noqa: E402
 
 INPUT_SIZE = 224
 HEAD_UNITS = 128
@@ -134,6 +134,7 @@ def main() -> None:
                     help="Sample adulterated 1:1 with pure (default: False, trains on full dataset with class weighting)")
     args = ap.parse_args()
 
+    tf.keras.utils.set_random_seed(SEED)
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
     ckpt_dir = OUTPUTS_DIR / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -161,8 +162,15 @@ def main() -> None:
     if args.skip_phase1:
         # Load the best Phase 1 checkpoint (or previous full model) and run only Phase 2
         p1_path = ckpt_dir / "best_phase1.keras"
-        if not p1_path.exists() and (OUTPUTS_DIR / "redchili_model.keras").exists():
-            p1_path = OUTPUTS_DIR / "redchili_model.keras"
+        if not p1_path.exists():
+            fallback = OUTPUTS_DIR / "redchili_model.keras"
+            if fallback.exists():
+                p1_path = fallback
+            else:
+                raise SystemExit(
+                    f"[train_redchili] --skip-phase1 requested, but neither {p1_path} "
+                    f"nor {fallback} exists."
+                )
         print(f"[train_redchili] --skip-phase1: loading {p1_path}")
         model = tf.keras.models.load_model(p1_path)
         h1 = {}
