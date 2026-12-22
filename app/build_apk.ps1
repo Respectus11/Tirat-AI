@@ -1,1 +1,13 @@
-﻿try { $inputFile = [System.IO.Path]::GetTempFileName(); 'y' | Out-File -FilePath $inputFile -Encoding ASCII -NoNewline; Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','npx eas build --profile preview --platform android' -RedirectStandardInput $inputFile -Wait -NoNewWindow } catch { Write-Error  }
+﻿Push-Location $PSScriptRoot
+try {
+    npx eas build --profile preview --platform android --non-interactive
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+} catch {
+    Write-Error $_
+    exit 1
+} finally {
+    Pop-Location
+}
+

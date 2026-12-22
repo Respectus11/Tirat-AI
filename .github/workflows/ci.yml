@@ -31,8 +31,35 @@ jobs:
       - name: TypeScript Strict Typecheck
         run: npm run typecheck
 
-      - name: ESLint
-        run: npm run lint
+      - name: ESLint (src & app)
+        run: npx eslint src app --max-warnings 10
 
       - name: Vitest Unit Tests
         run: npm test
+
+  python-checks:
+    name: Python Syntax & ML Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: model_training/requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r model_training/requirements.txt pytest
+
+      - name: Python Syntax Check
+        run: python -m compileall -q model_training
+
+      - name: Run ML Unit Tests
+        run: |
+          if [ -d model_training/tests ]; then
+            pytest model_training/tests
+          fi
