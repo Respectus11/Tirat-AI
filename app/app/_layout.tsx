@@ -40,8 +40,41 @@ const FONT_TIMEOUT_MS = 12_000;
 const SPLASH_HARD_LIMIT_MS = 15_000;
 
 /** Render-error boundary — a crash shows an actionable screen, not a white void. */
+function ErrorBoundaryFallback({
+  error,
+  onRetry,
+}: {
+  error: Error;
+  onRetry: () => void;
+}) {
+  const { t, lang } = useLocale();
+  const isAmharic = lang === "am";
+  return (
+    <View style={[styles.root, styles.boundary]}>
+      <View style={styles.boundaryIcon}>
+        <Ionicons name="bug-outline" size={38} color={colors.red} />
+      </View>
+      <Text style={styles.boundaryTitle}>ጥራት</Text>
+      <Text style={[styles.boundaryBody, isAmharic && styles.fontAm]}>
+        {String(error?.message ?? error)}
+      </Text>
+      <TouchableOpacity
+        style={styles.boundaryBtn}
+        onPress={onRetry}
+        activeOpacity={0.8}
+        accessibilityRole="button"
+        accessibilityLabel={t("retry")}
+      >
+        <Text style={[styles.boundaryBtnText, isAmharic && styles.fontAmBold]}>
+          {t("retry")}
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 class RootErrorBoundary extends React.Component<
-  { children: React.ReactNode },
+  { children: React.ReactNode; onReset?: () => void },
   { error: Error | null }
 > {
   state = { error: null as Error | null };
@@ -53,22 +86,13 @@ class RootErrorBoundary extends React.Component<
   render() {
     if (this.state.error) {
       return (
-        <View style={[styles.root, styles.boundary]}>
-          <View style={styles.boundaryIcon}>
-            <Ionicons name="bug-outline" size={38} color={colors.red} />
-          </View>
-          <Text style={styles.boundaryTitle}>ጥራት</Text>
-          <Text style={styles.boundaryBody}>
-            {String(this.state.error?.message ?? this.state.error)}
-          </Text>
-          <TouchableOpacity
-            style={styles.boundaryBtn}
-            onPress={() => this.setState({ error: null })}
-            activeOpacity={0.8}
-          >
-            <Text style={styles.boundaryBtnText}>Retry</Text>
-          </TouchableOpacity>
-        </View>
+        <ErrorBoundaryFallback
+          error={this.state.error}
+          onRetry={() => {
+            this.props.onReset?.();
+            this.setState({ error: null });
+          }}
+        />
       );
     }
     return this.props.children;
@@ -101,7 +125,15 @@ function ShellWithLocale() {
 }
 
 export default function RootLayout() {
-  const [dbReady, setDbReady] = useState(false);
+  const [dbError, setDbError] = useState<Error | null>(() => {
+    try {
+      initDb();
+      return null;
+    } catch (e) {
+      if (__DEV__) console.warn("[RootLayout] DB init failed:", e);
+      return e instanceof Error ? e : new Error(String(e));
+    }
+  });
   const [fontsTimedOut, setFontsTimedOut] = useState(false);
   const splashHidden = useRef(false);
 
@@ -114,21 +146,26 @@ export default function RootLayout() {
     Inter_700Bold,
   });
 
+  const initializeApp = useCallback(() => {
+    setDbError(null);
+    try {
+      initDb();
+      // Opportunistic drain of the opt-in contribution queue (stubbed no-op if unconfigured).
+      void flushQueue().catch(() => undefined);
+    } catch (e) {
+      if (__DEV__) console.warn("[RootLayout] DB init failed:", e);
+      setDbError(e instanceof Error ? e : new Error(String(e)));
+    }
+  }, []);
+
   useEffect(() => {
-    (async () => {
-      try {
-        initDb();
-        // Opportunistic drain of the opt-in contribution queue (stubbed no-op).
-        void flushQueue().catch(() => undefined);
-      } catch (e) {
-        if (__DEV__) console.warn("[RootLayout] DB init failed:", e);
-      } finally {
-        setDbReady(true);
-      }
-    })();
+    if (!dbError) {
+      // Opportunistic drain of the opt-in contribution queue (stubbed no-op if unconfigured).
+      void flushQueue().catch(() => undefined);
+    }
     // Warm the TFLite models so the first scan is instant (safe to fail here).
     void preloadModels().catch(() => undefined);
-  }, []);
+  }, [dbError]);
 
   // Failsafe 1: never wait for fonts longer than FONT_TIMEOUT_MS.
   useEffect(() => {
@@ -144,7 +181,7 @@ export default function RootLayout() {
     await SplashScreen.hideAsync().catch(() => undefined);
   }, []);
 
-  const resourcesReady = (fontsLoaded || fontsTimedOut) && dbReady;
+  const resourcesReady = fontsLoaded || fontsTimedOut;
 
   // Failsafe 2: hide as soon as resources are ready…
   useEffect(() => {
@@ -161,14 +198,24 @@ export default function RootLayout() {
     return null;
   }
 
-  return (
-    <RootErrorBoundary>
+  if (dbError) {
+    return (
       <View style={styles.root} onLayout={() => void hideSplash()}>
         <LocaleProvider>
-          <ShellWithLocale />
+          <ErrorBoundaryFallback error={dbError} onRetry={initializeApp} />
         </LocaleProvider>
       </View>
-    </RootErrorBoundary>
+    );
+  }
+
+  return (
+    <LocaleProvider>
+      <RootErrorBoundary onReset={initializeApp}>
+        <View style={styles.root} onLayout={() => void hideSplash()}>
+          <ShellWithLocale />
+        </View>
+      </RootErrorBoundary>
+    </LocaleProvider>
   );
 }
 
@@ -215,6 +262,12 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: typography.fontSize.md,
     fontFamily: typography.fontFamily.latinBold,
+  },
+  fontAm: {
+    fontFamily: typography.fontFamily.regular,
+  },
+  fontAmBold: {
+    fontFamily: typography.fontFamily.bold,
   },
 });
 

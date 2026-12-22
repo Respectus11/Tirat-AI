@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   Alert,
   ScrollView,
@@ -8,12 +8,14 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { useFocusEffect } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { Image } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
 import * as Haptics from "expo-haptics";
 import Constants from "expo-constants";
+import { CONFIDENCE_THRESHOLD, isUploadConfigured } from "../../src/config";
 import { getKV, pendingUploadCount, setKV } from "../../src/db/db";
 import { useLocale, type Language } from "../../src/i18n";
 import { flushQueue } from "../../src/upload/uploader";
@@ -27,6 +29,13 @@ export default function SettingsScreen() {
   const [optIn, setOptIn] = useState(() => getKV("opt_in") === "1");
   const [pendingCount, setPendingCount] = useState(() => pendingUploadCount());
   const [flushing, setFlushing] = useState(false);
+  const uploadConfigured = isUploadConfigured();
+
+  useFocusEffect(
+    useCallback(() => {
+      setPendingCount(pendingUploadCount());
+    }, []),
+  );
 
   const handleLangSelect = (selectedLang: Language) => {
     void Haptics.selectionAsync();
@@ -38,7 +47,7 @@ export default function SettingsScreen() {
     if (enabled) {
       Alert.alert(t("opt_in_alert_title"), t("opt_in_alert_body"), [
         { text: t("cancel"), style: "cancel", onPress: () => setOptIn(false) },
-        { text: "OK", onPress: () => { setOptIn(true); setKV("opt_in", "1"); } },
+        { text: t("ok"), onPress: () => { setOptIn(true); setKV("opt_in", "1"); } },
       ]);
     } else {
       setOptIn(false);
@@ -50,9 +59,11 @@ export default function SettingsScreen() {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setFlushing(true);
     try {
-      await flushQueue();
+      const res = await flushQueue();
       setPendingCount(pendingUploadCount());
-      Alert.alert("ጥራት AI", t("upload_stub_note"));
+      if (!res.configured) {
+        Alert.alert("ጥራት AI", t("upload_stub_note"));
+      }
     } finally {
       setFlushing(false);
     }
@@ -99,6 +110,8 @@ export default function SettingsScreen() {
             style={[styles.row, lang === "am" && styles.rowActive]}
             onPress={() => handleLangSelect("am")}
             activeOpacity={0.7}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: lang === "am" }}
           >
             <View style={styles.rowLeft}>
               <View style={[styles.iconCircle, lang === "am" && styles.iconCircleActive]}>
@@ -106,7 +119,9 @@ export default function SettingsScreen() {
               </View>
               <View>
                 <Text style={[styles.rowTitle, styles.fontAmBold]}>{t("lang_amharic")}</Text>
-                <Text style={styles.rowSubtitle}>Amharic (Default)</Text>
+                <Text style={[styles.rowSubtitle, isAmharic && styles.fontAm]}>
+                  {t("lang_amharic_sub")}
+                </Text>
               </View>
             </View>
             {lang === "am" && <Ionicons name="checkmark-circle" size={24} color={colors.primary} />}
@@ -118,6 +133,8 @@ export default function SettingsScreen() {
             style={[styles.row, lang === "en" && styles.rowActive]}
             onPress={() => handleLangSelect("en")}
             activeOpacity={0.7}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: lang === "en" }}
           >
             <View style={styles.rowLeft}>
               <View style={[styles.iconCircle, lang === "en" && styles.iconCircleActive]}>
@@ -129,7 +146,9 @@ export default function SettingsScreen() {
               </View>
               <View>
                 <Text style={styles.rowTitle}>{t("lang_english")}</Text>
-                <Text style={styles.rowSubtitle}>English</Text>
+                <Text style={[styles.rowSubtitle, isAmharic && styles.fontAm]}>
+                  {t("lang_english_sub")}
+                </Text>
               </View>
             </View>
             {lang === "en" && <Ionicons name="checkmark-circle" size={24} color={colors.primary} />}
@@ -159,6 +178,7 @@ export default function SettingsScreen() {
             <Switch
               value={optIn}
               onValueChange={handleOptInToggle}
+              accessibilityLabel={t("help_improve")}
               trackColor={{ false: colors.line, true: colors.primaryLight }}
               thumbColor={optIn ? colors.primary : "#f4f3f4"}
             />
@@ -167,19 +187,28 @@ export default function SettingsScreen() {
             <>
               <View style={styles.divider} />
               <View style={styles.row}>
-                <View style={styles.rowLeft}>
+                <View style={styles.rowLeftFlex}>
                   <View style={styles.iconCircle}>
                     <MaterialCommunityIcons name="folder-clock-outline" size={20} color={colors.inkMuted} />
                   </View>
-                  <View>
+                  <View style={styles.textWrap}>
                     <Text style={[styles.rowTitle, isAmharic && styles.fontAmBold]}>
                       {t("pending_uploads")}
                     </Text>
-                    <Text style={styles.rowSubtitle}>{pendingCount} scans</Text>
+                    <Text style={[styles.rowSubtitle, isAmharic && styles.fontAm]}>
+                      {t("pending_scans_count", { count: pendingCount })}
+                    </Text>
+                    {!uploadConfigured && (
+                      <Text style={[styles.offlineQueueNote, isAmharic && styles.fontAm]}>
+                        {t("upload_offline_only")}
+                      </Text>
+                    )}
                   </View>
                 </View>
                 <TouchableOpacity
                   style={styles.actionPill}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("try_upload_now")}
                   onPress={() => void handleFlushQueue()}
                   disabled={flushing}
                 >
@@ -206,23 +235,31 @@ export default function SettingsScreen() {
             />
             <View style={styles.aboutMeta}>
               <Text style={styles.aboutAppName}>ጥራት (Tirat AI)</Text>
-              <Text style={styles.aboutVersion}>
-                {`v${Constants.expoConfig?.version ?? "0.2.1"} · On-device MobileNetV3`}
+              <Text style={[styles.aboutVersion, isAmharic && styles.fontAm]}>
+                {t("about_version", { version: Constants.expoConfig?.version ?? "0.2.1" })}
               </Text>
-              <Text style={styles.aboutDesc}>
-                Open-source AI tool to screen food samples (pure red chili powder and teff flour) for adulteration.
+              <Text style={[styles.aboutDesc, isAmharic && styles.fontAm]}>
+                {t("about_desc")}
               </Text>
             </View>
           </View>
           <View style={styles.divider} />
           <View style={styles.metaRow}>
-            <Text style={styles.metaKey}>Model Input</Text>
-            <Text style={styles.metaVal}>224 × 224 px · TFLite Float16</Text>
+            <Text style={[styles.metaKey, isAmharic && styles.fontAm]}>
+              {t("meta_model_input")}
+            </Text>
+            <Text style={[styles.metaVal, isAmharic && styles.fontAm]}>
+              {t("meta_model_input_val")}
+            </Text>
           </View>
           <View style={styles.divider} />
           <View style={styles.metaRow}>
-            <Text style={styles.metaKey}>Confidence Gate</Text>
-            <Text style={styles.metaVal}>≥ 70% required</Text>
+            <Text style={[styles.metaKey, isAmharic && styles.fontAm]}>
+              {t("meta_confidence_gate")}
+            </Text>
+            <Text style={[styles.metaVal, isAmharic && styles.fontAm]}>
+              {t("meta_confidence_gate_val", { pct: Math.round(CONFIDENCE_THRESHOLD * 100) })}
+            </Text>
           </View>
         </View>
       </View>
@@ -312,7 +349,18 @@ const styles = StyleSheet.create({
   rowSubtitle: { fontSize: typography.fontSize.xs, color: colors.inkSubtle, marginTop: 2 },
   rowDesc: { fontSize: typography.fontSize.xs, color: colors.inkMuted, marginTop: 4, lineHeight: 16 },
   divider: { height: 1, backgroundColor: colors.line, marginLeft: 56 },
-  actionPill: { backgroundColor: colors.primarySoft, paddingHorizontal: spacing.md, paddingVertical: 6, borderRadius: radius.full },
+  actionPill: {
+    backgroundColor: colors.primarySoft,
+    paddingHorizontal: spacing.md,
+    minHeight: 44,
+    justifyContent: "center",
+    borderRadius: radius.full,
+  },
+  offlineQueueNote: {
+    fontSize: typography.fontSize.xs,
+    color: colors.amber,
+    marginTop: 2,
+  },
   actionPillText: { color: colors.primaryDark, fontSize: typography.fontSize.xs, fontFamily: typography.fontFamily.latinBold },
   aboutHeader: { flexDirection: "row", padding: spacing.md, gap: spacing.md, alignItems: "center" },
   aboutThumb: { width: 60, height: 60, borderRadius: radius.sm },

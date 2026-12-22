@@ -29,7 +29,7 @@ export const colors = {
   // Typography
   ink: "#1E1E1B",              // Near black high contrast
   inkMuted: "#5E5B52",         // Secondary text (meets 4.5:1 AA contrast on bg)
-  inkSubtle: "#8A867B",        // De-emphasized metadata
+  inkSubtle: "#6B675E",        // De-emphasized metadata (meets 4.5:1 AA contrast on bg/surface)
   muted: "#5E5B52",            // backward-compat alias
   white: "#FFFFFF",
   black: "#000000",

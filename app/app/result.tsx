@@ -34,7 +34,7 @@ import { persistPhoto } from "../src/util/fs";
 type Phase =
   | { kind: "analyzing" }
   | { kind: "error"; message: string; model: boolean }
-  | { kind: "not_food"; isBlur?: boolean }
+  | { kind: "not_food"; isBlur?: boolean; isTexture?: boolean }
   | {
       kind: "done";
       verdict: VerdictKey | "inconclusive";
@@ -100,13 +100,16 @@ export default function ResultScreen() {
   const isAmharic = lang === "am";
   const params = useLocalSearchParams<{ photo?: string; foodType?: FoodType }>();
   const foodType = params.foodType ?? "redchili";
-  const [phase, setPhase] = useState<Phase>({ kind: "analyzing" });
+  const hasPhoto = typeof params.photo === "string" && params.photo.length > 0;
+  const [phase, setPhase] = useState<Phase>(() =>
+    hasPhoto
+      ? { kind: "analyzing" }
+      : { kind: "error", message: t("missing_photo_error"), model: false },
+  );
+  const [retryKey, setRetryKey] = useState(0);
 
   // Guards so tapping Retry never persists the same scan twice.
   const savedRef = useRef(false);
-
-  // Guard against setState on unmounted component when user navigates away during inference.
-  const isCancelled = useRef(false);
 
   // Entrance choreography for the verdict card.
   const entrance = useRef(new Animated.Value(0)).current;
@@ -115,19 +118,23 @@ export default function ResultScreen() {
     void Haptics.notificationAsync(type).catch(() => undefined);
   }, []);
 
-  const run = useCallback(
-    async (photoUri: string) => {
-      isCancelled.current = false;
-      savedRef.current = false;
-      entrance.setValue(0);
-      setPhase({ kind: "analyzing" });
+  useEffect(() => {
+    if (!hasPhoto || typeof params.photo !== "string") return;
+    const photoUri = params.photo;
+    let cancelled = false;
+    savedRef.current = false;
+    entrance.setValue(0);
+
+    void (async () => {
       const r = await analyzePhoto(photoUri, foodType);
-      if (isCancelled.current) return;
+      if (cancelled) return;
       if (r.status === "not_food" || r.status === "blurry") {
         // Not a powder sample (hand, table, …) or blurry — show guidance, save nothing.
         fireHaptic(Haptics.NotificationFeedbackType.Warning);
-        if (isCancelled.current) return;
-        setPhase({ kind: "not_food", isBlur: r.status === "blurry" });
+        if (cancelled) return;
+        const msgLower = r.message.toLowerCase();
+        const isTexture = msgLower.includes("texture") || msgLower.includes("uniform");
+        setPhase({ kind: "not_food", isBlur: r.status === "blurry", isTexture });
         return;
       }
       if (r.status !== "ok") {
@@ -137,9 +144,10 @@ export default function ResultScreen() {
       const verdict: VerdictKey | "inconclusive" =
         r.confidence < CONFIDENCE_THRESHOLD ? "inconclusive" : r.verdict;
       try {
-        if (!savedRef.current) {
+        // Teff mode is a demo — never persist dummy verdicts to SQLite History.
+        if (foodType !== "teff" && !savedRef.current) {
           const savedPath = await persistPhoto(photoUri);
-          if (isCancelled.current) return;
+          if (cancelled) return;
           const id = saveResult({
             photoPath: savedPath,
             verdict: verdict as Verdict,
@@ -153,12 +161,12 @@ export default function ResultScreen() {
         }
       } catch (err) {
         // Persistence failed but the analysis itself is still valid — show it.
-        if (isCancelled.current) return;
+        if (cancelled) return;
         if (__DEV__) console.warn("[result] save failed:", err);
       }
-      if (isCancelled.current) return;
+      if (cancelled) return;
       fireHaptic(VERDICT_THEME[verdict].haptic);
-      if (isCancelled.current) return;
+      if (cancelled) return;
       setPhase({ kind: "done", verdict, confidence: r.confidence, estPct: r.estPct, foodType });
       Animated.spring(entrance, {
         toValue: 1,
@@ -166,20 +174,17 @@ export default function ResultScreen() {
         tension: 60,
         useNativeDriver: true,
       }).start();
-    },
-    [entrance, fireHaptic, foodType],
-  );
+    })();
 
-  useEffect(() => {
-    if (typeof params.photo === "string" && params.photo.length > 0) {
-      void run(params.photo);
-    } else {
-      setPhase({ kind: "error", message: "Missing photo parameter", model: false });
-    }
     return () => {
-      isCancelled.current = true;
+      cancelled = true;
     };
-  }, [params.photo, run]);
+  }, [entrance, fireHaptic, foodType, hasPhoto, params.photo, retryKey]);
+
+  const handleRetry = () => {
+    setPhase({ kind: "analyzing" });
+    setRetryKey((k) => k + 1);
+  };
 
   if (phase.kind === "analyzing") {
     return (
@@ -208,10 +213,12 @@ export default function ResultScreen() {
         <Text style={[styles.errBody, isAmharic && styles.fontAm]}>
           {phase.model ? t("model_missing_body") : phase.message}
         </Text>
-        {params.photo && (
+        {hasPhoto && (
           <TouchableOpacity
             style={styles.primaryBtn}
-            onPress={() => void run(params.photo!)}
+            accessibilityRole="button"
+            accessibilityLabel={t("retry")}
+            onPress={handleRetry}
             activeOpacity={0.8}
           >
             <Ionicons name="refresh" size={18} color="#fff" />
@@ -220,7 +227,12 @@ export default function ResultScreen() {
             </Text>
           </TouchableOpacity>
         )}
-        <TouchableOpacity style={styles.ghostBtn} onPress={() => router.back()}>
+        <TouchableOpacity
+          style={styles.ghostBtn}
+          accessibilityRole="button"
+          accessibilityLabel={t("new_scan")}
+          onPress={() => router.back()}
+        >
           <Text style={[styles.ghostBtnText, isAmharic && styles.fontAm]}>
             {t("new_scan")}
           </Text>
@@ -245,23 +257,22 @@ export default function ResultScreen() {
         <Text style={[styles.errBody, isAmharic && styles.fontAm]}>
           {phase.isBlur
             ? t("not_food_blur_body")
+            : phase.isTexture
+            ? t("not_food_texture_body")
             : foodType === "teff"
             ? t("not_food_teff_body")
             : t("not_food_body")}
         </Text>
         <TouchableOpacity
           style={styles.primaryBtn}
+          accessibilityRole="button"
+          accessibilityLabel={t("retake")}
           onPress={() => router.back()}
           activeOpacity={0.8}
         >
           <Ionicons name="camera-reverse-outline" size={18} color="#fff" />
           <Text style={[styles.primaryBtnText, isAmharic && styles.fontAmBold]}>
             {t("retake")}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.ghostBtn} onPress={() => router.back()}>
-          <Text style={[styles.ghostBtnText, isAmharic && styles.fontAm]}>
-            {t("new_scan")}
           </Text>
         </TouchableOpacity>
       </Centered>
@@ -314,14 +325,14 @@ export default function ResultScreen() {
         >
           {/* Food type badge */}
           <View style={styles.foodBadge}>
-            <Text style={styles.foodBadgeText}>
+            <Text style={[styles.foodBadgeText, isAmharic && styles.fontAmBold]}>
               {phase.foodType === "redchili" ? t("food_badge_redchili") : t("food_badge_teff")}
             </Text>
           </View>
 
           {isAdulterated && (
             <View style={styles.kickerPill}>
-              <Text style={styles.kickerText}>
+              <Text style={[styles.kickerText, isAmharic && styles.fontAmBold]}>
                 {t("adulterated_generic").toUpperCase()}
               </Text>
             </View>
@@ -376,7 +387,9 @@ export default function ResultScreen() {
       {phase.foodType === "redchili" && (
         <View style={styles.datasetDisclaimerBox}>
           <Ionicons name="information-circle" size={18} color="#D97706" style={{ marginTop: 2 }} />
-          <Text style={styles.datasetDisclaimerText}>{t("redchili_disclaimer")}</Text>
+          <Text style={[styles.datasetDisclaimerText, isAmharic && styles.fontAm]}>
+            {t("redchili_disclaimer")}
+          </Text>
         </View>
       )}
 
@@ -384,22 +397,26 @@ export default function ResultScreen() {
       {phase.foodType === "teff" && (
         <View style={styles.datasetDisclaimerBox}>
           <Ionicons name="flask-outline" size={18} color="#D97706" style={{ marginTop: 2 }} />
-          <Text style={styles.datasetDisclaimerText}>{t("teff_demo_badge")}</Text>
+          <Text style={[styles.datasetDisclaimerText, isAmharic && styles.fontAm]}>
+            {t("teff_demo_badge")}
+          </Text>
         </View>
       )}
 
-      <Text style={[styles.savedNote, isAmharic && styles.fontAm]}>{t("saved_note")}</Text>
+      {phase.foodType !== "teff" && (
+        <Text style={[styles.savedNote, isAmharic && styles.fontAm]}>{t("saved_note")}</Text>
+      )}
       <Text style={[styles.disclaimer, isAmharic && styles.fontAm]}>{t("disclaimer")}</Text>
 
       <View style={styles.actions}>
-        <TouchableOpacity style={styles.secondaryBtn} onPress={() => router.back()} activeOpacity={0.8}>
-          <Ionicons name="camera-reverse-outline" size={18} color={colors.primaryDark} />
-          <Text style={[styles.secondaryBtnText, isAmharic && styles.fontAmBold]}>
-            {t("retake")}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.primaryBtnWide} onPress={() => router.back()} activeOpacity={0.8}>
-          <Ionicons name="add-circle-outline" size={18} color="#fff" />
+        <TouchableOpacity
+          style={styles.primaryBtnWide}
+          accessibilityRole="button"
+          accessibilityLabel={t("new_scan")}
+          onPress={() => router.back()}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="camera-outline" size={18} color="#fff" />
           <Text style={[styles.primaryBtnWideText, isAmharic && styles.fontAmBold]}>
             {t("new_scan")}
           </Text>

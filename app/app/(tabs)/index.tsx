@@ -1,12 +1,15 @@
 // Scan tab: permission gate -> live camera with viewfinder guide & teff tips -> shutter.
 
 import { CameraView, useCameraPermissions } from "expo-camera";
+import * as Linking from "expo-linking";
 import { router, useFocusEffect } from "expo-router";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Animated,
   Easing,
+  Pressable,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -29,6 +32,8 @@ export default function ScanScreen() {
   const [flashOn, setFlashOn] = useState(false);
   const [busy, setBusy] = useState(false);
   const [focused, setFocused] = useState(true);
+  const [autofocusMode, setAutofocusMode] = useState<"on" | "off">("on");
+  const [focusPulse, setFocusPulse] = useState(false);
   const [foodType, setFoodType] = useState<"teff" | "redchili">("redchili");
 
   // Slow breathing pulse on the viewfinder guide (native driver, opacity only).
@@ -57,13 +62,26 @@ export default function ScanScreen() {
   useFocusEffect(
     useCallback(() => {
       setFocused(true);
-      return () => setFocused(false);
+      return () => {
+        setFocused(false);
+        setFlashOn(false);
+      };
     }, []),
   );
 
   const toggleFlash = () => {
     void Haptics.selectionAsync();
     setFlashOn((prev) => !prev);
+  };
+
+  const triggerFocus = () => {
+    void Haptics.selectionAsync();
+    setAutofocusMode("off");
+    setFocusPulse(true);
+    setTimeout(() => {
+      setAutofocusMode("on");
+      setFocusPulse(false);
+    }, 180);
   };
 
   const takePhoto = async () => {
@@ -74,7 +92,11 @@ export default function ScanScreen() {
       const pic = await cameraRef.current.takePictureAsync({ quality: 0.9 });
       if (pic?.uri) {
         router.push({ pathname: "/result", params: { photo: pic.uri, foodType } });
+      } else {
+        Alert.alert(t("camera_error_title"), t("camera_error_body"));
       }
+    } catch {
+      Alert.alert(t("camera_error_title"), t("camera_error_body"));
     } finally {
       setBusy(false);
     }
@@ -85,6 +107,7 @@ export default function ScanScreen() {
   }
 
   if (!permission.granted) {
+    const blocked = permission.canAskAgain === false;
     return (
       <View style={[styles.center, { backgroundColor: colors.bg, paddingBottom: insets.bottom + spacing.xl }]}>
         <View style={styles.permIconCircle}>
@@ -94,15 +117,23 @@ export default function ScanScreen() {
           {t("permission_title")}
         </Text>
         <Text style={[styles.permBody, isAmharic && styles.fontAm]}>
-          {t("permission_body")}
+          {blocked ? t("permission_denied_settings") : t("permission_body")}
         </Text>
         <TouchableOpacity
           style={styles.primaryBtn}
-          onPress={() => void requestPermission()}
+          accessibilityRole="button"
+          accessibilityLabel={blocked ? t("open_settings") : t("grant_permission")}
+          onPress={() => {
+            if (blocked) {
+              void Linking.openSettings();
+            } else {
+              void requestPermission();
+            }
+          }}
           activeOpacity={0.8}
         >
           <Text style={[styles.primaryBtnText, isAmharic && styles.fontAmBold]}>
-            {t("grant_permission")}
+            {blocked ? t("open_settings") : t("grant_permission")}
           </Text>
         </TouchableOpacity>
       </View>
@@ -115,10 +146,11 @@ export default function ScanScreen() {
         <>
           {/* CameraView does not support children — overlays are siblings above it */}
           <CameraView
-          ref={cameraRef}
-          style={StyleSheet.absoluteFill}
-          facing="back"
-          enableTorch={flashOn}
+            ref={cameraRef}
+            style={StyleSheet.absoluteFill}
+            facing="back"
+            autofocus={autofocusMode}
+            enableTorch={flashOn}
           />
           {/* Top Bar with brand mark & food selector toggle */}
           <View style={[styles.topBar, { paddingTop: insets.top + spacing.sm }]}>
@@ -128,30 +160,50 @@ export default function ScanScreen() {
                 {t("capture_title")}
               </Text>
             </View>
-            <View style={styles.foodSelectorRow}>
+            <View style={styles.foodSelectorRow} accessibilityRole="tablist">
               <TouchableOpacity
                 style={[styles.foodSelectorTab, foodType === "teff" && styles.foodSelectorTabActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: foodType === "teff" }}
                 onPress={() => setFoodType("teff")}
                 activeOpacity={0.8}
               >
-                <Text style={[styles.foodSelectorText, foodType === "teff" && styles.foodSelectorTextActive]}>
-                  🌾 Teff Flour
+                <Text
+                  style={[
+                    styles.foodSelectorText,
+                    foodType === "teff" && styles.foodSelectorTextActive,
+                    isAmharic && styles.fontAm,
+                  ]}
+                >
+                  {t("food_teff_tab")}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.foodSelectorTab, foodType === "redchili" && styles.foodSelectorTabActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: foodType === "redchili" }}
                 onPress={() => setFoodType("redchili")}
                 activeOpacity={0.8}
               >
-                <Text style={[styles.foodSelectorText, foodType === "redchili" && styles.foodSelectorTextActive, isAmharic && styles.fontAm]}>
-                  {isAmharic ? "🌶 ንጹሕ በርበሬ" : "🌶 Pure Chili"}
+                <Text
+                  style={[
+                    styles.foodSelectorText,
+                    foodType === "redchili" && styles.foodSelectorTextActive,
+                    isAmharic && styles.fontAm,
+                  ]}
+                >
+                  {t("food_redchili_tab")}
                 </Text>
               </TouchableOpacity>
             </View>
           </View>
 
-          {/* Viewfinder Target & Angle Guidance */}
-          <View style={styles.guideWrap} pointerEvents="none">
+          {/* Viewfinder Target & Angle Guidance (tap to re-focus) */}
+          <Pressable
+            style={styles.guideWrap}
+            onPress={triggerFocus}
+            accessibilityLabel={t("tap_to_focus_hint")}
+          >
             <View style={styles.flatnessHintPill}>
               <Ionicons name="scan-outline" size={13} color="#FFD54A" />
               <Text style={[styles.flatnessHintText, isAmharic && styles.fontAm]}>
@@ -168,7 +220,7 @@ export default function ScanScreen() {
               />
               {/* Center reticle leveling target */}
               <View style={styles.reticleCenter}>
-                <View style={styles.reticleCircle} />
+                <View style={[styles.reticleCircle, focusPulse && styles.reticleCircleActive]} />
                 <View style={styles.reticleDot} />
               </View>
               {/* Corner accents */}
@@ -178,10 +230,12 @@ export default function ScanScreen() {
               <View style={[styles.corner, styles.cornerBR]} />
             </View>
 
-            <Text style={[styles.fillHintText, isAmharic && styles.fontAm]}>
-              {t("instr_fill_box")}
-            </Text>
-          </View>
+            <View style={styles.fillHintPill}>
+              <Text style={[styles.fillHintText, isAmharic && styles.fontAm]}>
+                {t("instr_fill_box")}
+              </Text>
+            </View>
+          </Pressable>
 
           {/* Bottom Bar: instruction chips & shutter controls */}
           <View style={[styles.bottomBar, { paddingBottom: insets.bottom + spacing.md }]}>
@@ -204,21 +258,26 @@ export default function ScanScreen() {
               {/* Flash toggle */}
               <TouchableOpacity
                 style={styles.controlBtn}
-                accessibilityLabel="Flash toggle"
+                accessibilityRole="button"
+                accessibilityLabel={t("flash_toggle_label")}
+                accessibilityState={{ checked: flashOn }}
                 onPress={toggleFlash}
                 activeOpacity={0.7}
               >
                 <Ionicons
                   name={flashOn ? "flash" : "flash-off"}
                   size={24}
-                  color={flashOn ? "#FFD54A" : "rgba(255,255,255,0.6)"}
+                  color={flashOn ? "#FFD54A" : "rgba(255,255,255,0.75)"}
                 />
-                <Text style={styles.controlBtnText}>{flashOn ? "ON" : "OFF"}</Text>
+                <Text style={[styles.controlBtnText, isAmharic && styles.fontAmBold]}>
+                  {flashOn ? t("flash_on") : t("flash_off")}
+                </Text>
               </TouchableOpacity>
 
               {/* Shutter button */}
               <TouchableOpacity
                 style={styles.shutterOuter}
+                accessibilityRole="button"
                 accessibilityLabel={t("shutter")}
                 disabled={busy}
                 onPress={() => void takePhoto()}
@@ -344,10 +403,17 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
   },
+  fillHintPill: {
+    backgroundColor: "rgba(0, 0, 0, 0.72)",
+    paddingVertical: 5,
+    paddingHorizontal: 12,
+    borderRadius: radius.full,
+    marginTop: spacing.xs + 2,
+    maxWidth: 300,
+  },
   fillHintText: {
-    color: "rgba(255, 255, 255, 0.75)",
+    color: "#FFFFFF",
     fontSize: 11,
-    marginTop: spacing.xs,
     textAlign: "center",
   },
   guideBox: {
@@ -375,6 +441,11 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: "rgba(255, 255, 255, 0.3)",
     borderStyle: "dashed",
+  },
+  reticleCircleActive: {
+    borderColor: "#FFD54A",
+    borderStyle: "solid",
+    transform: [{ scale: 0.85 }],
   },
   reticleDot: {
     position: "absolute",
@@ -452,7 +523,9 @@ const styles = StyleSheet.create({
   },
   controlBtn: {
     width: 64,
+    minHeight: 48,
     alignItems: "center",
+    justifyContent: "center",
     gap: 2,
   },
   controlBtnSpacer: {
@@ -489,20 +562,22 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: spacing.xs,
     marginTop: spacing.xs + 2,
-    backgroundColor: "rgba(0, 0, 0, 0.5)",
-    padding: 3,
+    backgroundColor: "rgba(0, 0, 0, 0.65)",
+    padding: 4,
     borderRadius: radius.full,
   },
   foodSelectorTab: {
+    minHeight: 44,
     paddingHorizontal: spacing.md,
-    paddingVertical: 5,
+    justifyContent: "center",
+    alignItems: "center",
     borderRadius: radius.full,
   },
   foodSelectorTabActive: {
     backgroundColor: colors.primary,
   },
   foodSelectorText: {
-    color: "rgba(255, 255, 255, 0.7)",
+    color: "rgba(255, 255, 255, 0.85)",
     fontSize: 12,
     fontFamily: typography.fontFamily.latinMedium,
   },

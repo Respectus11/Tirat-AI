@@ -8,6 +8,7 @@ import React, { useCallback, useMemo, useState } from "react";
 import {
   Alert,
   FlatList,
+  Modal,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -17,7 +18,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
-import { clearHistory, getHistory, type HistoryRow, type Verdict } from "../../src/db/db";
+import { clearHistory, deleteScanById, getHistory, type HistoryRow, type Verdict } from "../../src/db/db";
 import { useLocale } from "../../src/i18n";
 import { colors, radius, shadows, spacing, typography } from "../../src/theme";
 
@@ -56,12 +57,30 @@ export default function HistoryScreen() {
   const insets = useSafeAreaInsets();
   const isAmharic = lang === "am";
   const [rows, setRows] = useState<HistoryRow[]>([]);
+  const [selected, setSelected] = useState<HistoryRow | null>(null);
 
   useFocusEffect(
     useCallback(() => {
       setRows(getHistory());
     }, []),
   );
+
+  const confirmDeleteOne = (item: HistoryRow) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    Alert.alert(t("delete_scan"), t("delete_scan_confirm"), [
+      { text: t("cancel"), style: "cancel" },
+      {
+        text: t("delete"),
+        style: "destructive",
+        onPress: () => {
+          void deleteScanById(item.id).then(() => {
+            setRows((prev) => prev.filter((r) => r.id !== item.id));
+            setSelected(null);
+          });
+        },
+      },
+    ]);
+  };
 
   const stats = useMemo(() => {
     const total = rows.length;
@@ -115,6 +134,8 @@ export default function HistoryScreen() {
         </Text>
         <TouchableOpacity
           style={styles.emptyCta}
+          accessibilityRole="button"
+          accessibilityLabel={t("tab_capture")}
           activeOpacity={0.8}
           onPress={() => router.navigate("/")}
         >
@@ -130,25 +151,31 @@ export default function HistoryScreen() {
   return (
     <View style={styles.screen}>
       <FlatList
-        contentContainerStyle={{ padding: spacing.md, paddingBottom: insets.bottom + spacing.xl }}
+        contentContainerStyle={{
+          padding: spacing.md,
+          paddingTop: insets.top + spacing.md,
+          paddingBottom: insets.bottom + 84,
+        }}
         data={rows}
         keyExtractor={(r) => String(r.id)}
         ItemSeparatorComponent={Separator}
         ListHeaderComponent={
           <>
             <View style={styles.statsRow}>
-              <StatCard icon="albums" label={t("tab_history")} value={String(stats.total)} />
+              <StatCard icon="albums" label={t("tab_history")} value={String(stats.total)} isAmharic={isAmharic} />
               <StatCard
                 icon="shield-checkmark"
                 label={t("verdict_pure")}
                 value={stats.purePct != null ? `${stats.purePct}%` : "—"}
                 tone="good"
+                isAmharic={isAmharic}
               />
               <StatCard
                 icon="alert-circle"
                 label={t("adulterated_generic")}
                 value={String(stats.flagged)}
                 tone={stats.flagged > 0 ? "bad" : undefined}
+                isAmharic={isAmharic}
               />
             </View>
             <Text style={[styles.listTitle, isAmharic && styles.fontAmBold]}>
@@ -159,12 +186,23 @@ export default function HistoryScreen() {
         renderItem={({ item }) => {
           const meta = VERDICT_META[item.verdict];
           return (
-            <View style={styles.row}>
-              <Image source={{ uri: item.photo_path }} style={styles.thumb} contentFit="cover" />
+            <TouchableOpacity
+              style={styles.row}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel={`${t(meta.label)} ${Math.round(item.confidence * 100)}%`}
+              onPress={() => setSelected(item)}
+            >
+              <Image
+                source={{ uri: item.photo_path }}
+                style={styles.thumb}
+                contentFit="cover"
+                accessibilityLabel={t(meta.label)}
+              />
               <View style={styles.rowMain}>
                 <View style={[styles.chip, { backgroundColor: meta.softBg }]}>
                   <Ionicons name={meta.icon} size={12} color={meta.color} />
-                  <Text style={[styles.chipText, { color: meta.color }]}>
+                  <Text style={[styles.chipText, { color: meta.color }, isAmharic && styles.fontAmBold]}>
                     {t(meta.label)}
                   </Text>
                 </View>
@@ -184,12 +222,15 @@ export default function HistoryScreen() {
                   <View style={styles.queuedDot} />
                 </View>
               )}
-            </View>
+              <Ionicons name="chevron-forward" size={16} color={colors.inkSubtle} />
+            </TouchableOpacity>
           );
         }}
       />
       <TouchableOpacity
         style={[styles.clearBtn, { marginBottom: insets.bottom + spacing.sm }]}
+        accessibilityRole="button"
+        accessibilityLabel={t("clear_history")}
         onPress={confirmClear}
         activeOpacity={0.8}
       >
@@ -198,6 +239,77 @@ export default function HistoryScreen() {
           {t("clear_history")}
         </Text>
       </TouchableOpacity>
+
+      <Modal
+        visible={selected != null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelected(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          {selected && (
+            <View style={styles.modalCard}>
+              <Image
+                source={{ uri: selected.photo_path }}
+                style={styles.modalPhoto}
+                contentFit="cover"
+                accessibilityLabel={t(VERDICT_META[selected.verdict].label)}
+              />
+              <View style={styles.modalBody}>
+                <View style={[styles.chip, { backgroundColor: VERDICT_META[selected.verdict].softBg }]}>
+                  <Ionicons
+                    name={VERDICT_META[selected.verdict].icon}
+                    size={14}
+                    color={VERDICT_META[selected.verdict].color}
+                  />
+                  <Text
+                    style={[
+                      styles.chipText,
+                      { color: VERDICT_META[selected.verdict].color },
+                      isAmharic && styles.fontAmBold,
+                    ]}
+                  >
+                    {t(VERDICT_META[selected.verdict].label)}
+                  </Text>
+                </View>
+                <Text style={[styles.modalMeta, isAmharic && styles.fontAm]}>
+                  {selected.food_type === "redchili" ? t("food_badge_redchili") : t("food_badge_teff")}
+                </Text>
+                <Text style={[styles.modalMeta, isAmharic && styles.fontAm]}>
+                  {formatWhen(selected.created_at)}
+                </Text>
+                <Text style={[styles.modalMeta, isAmharic && styles.fontAm]}>
+                  {t("confidence")}: {Math.round(selected.confidence * 100)}%
+                  {selected.est_pct != null ? ` · ${t("est_pct")}: ${selected.est_pct}%` : ""}
+                </Text>
+                <View style={styles.modalActions}>
+                  <TouchableOpacity
+                    style={styles.modalDeleteBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("delete_scan")}
+                    onPress={() => confirmDeleteOne(selected)}
+                  >
+                    <Ionicons name="trash-outline" size={16} color={colors.red} />
+                    <Text style={[styles.modalDeleteText, isAmharic && styles.fontAmBold]}>
+                      {t("delete_scan")}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.modalCloseBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("scan_detail_close")}
+                    onPress={() => setSelected(null)}
+                  >
+                    <Text style={[styles.modalCloseText, isAmharic && styles.fontAmBold]}>
+                      {t("scan_detail_close")}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          )}
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -207,11 +319,13 @@ function StatCard({
   label,
   value,
   tone,
+  isAmharic,
 }: {
   icon: keyof typeof Ionicons.glyphMap;
   label: string;
   value: string;
   tone?: "good" | "bad";
+  isAmharic?: boolean;
 }) {
   const accent =
     tone === "good" ? colors.green : tone === "bad" ? colors.red : colors.primary;
@@ -219,7 +333,7 @@ function StatCard({
     <View style={styles.statCard}>
       <Ionicons name={icon} size={15} color={accent} />
       <Text style={[styles.statValue, { color: accent }]}>{value}</Text>
-      <Text style={styles.statLabel} numberOfLines={1}>
+      <Text style={[styles.statLabel, isAmharic && styles.fontAm]} numberOfLines={1}>
         {label}
       </Text>
     </View>
@@ -357,4 +471,65 @@ const styles = StyleSheet.create({
 
   fontAm: { fontFamily: typography.fontFamily.regular },
   fontAmBold: { fontFamily: typography.fontFamily.bold },
+
+  // Detail modal
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    justifyContent: "center",
+    padding: spacing.lg,
+  },
+  modalCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    overflow: "hidden",
+    ...shadows.lg,
+  },
+  modalPhoto: {
+    width: "100%",
+    height: 220,
+    backgroundColor: colors.line,
+  },
+  modalBody: {
+    padding: spacing.md,
+    gap: spacing.xs + 2,
+  },
+  modalMeta: {
+    fontSize: typography.fontSize.sm,
+    fontFamily: typography.fontFamily.latinRegular,
+    color: colors.inkMuted,
+  },
+  modalActions: {
+    flexDirection: "row",
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+  },
+  modalDeleteBtn: {
+    flex: 1,
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.xs,
+    borderRadius: radius.md,
+    backgroundColor: colors.redSoft,
+  },
+  modalDeleteText: {
+    color: colors.red,
+    fontSize: typography.fontSize.sm,
+    fontFamily: typography.fontFamily.latinBold,
+  },
+  modalCloseBtn: {
+    flex: 1,
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceMuted,
+  },
+  modalCloseText: {
+    color: colors.ink,
+    fontSize: typography.fontSize.sm,
+    fontFamily: typography.fontFamily.latinBold,
+  },
 });
