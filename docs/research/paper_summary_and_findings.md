@@ -15,10 +15,10 @@ The study investigated the **Wonder Hot (WH)** variety of red chilli (*Capsicum 
 The authors formulated a **16-class dataset** consisting of:
 1. **Pure Red Chilli (`WH00`)**: 0% adulteration.
 2. **5 Natural Bulking Adulterants** at **3 Concentration Levels (5%, 10%, 15%)**:
-   - **Wheat Bran (`WHBM`)**: Coarse outer grain husk; mimics ground pericarp flakes.
-   - **Rice Hull / Husk (`WHRH`)**: Fibrous silica-dense milling byproduct.
+   - **Wheat Bran (`WHWB`)**: Coarse outer grain husk; mimics ground pericarp flakes.
+   - **Rice Bran (`WHRB`)**: Fibrous silica-dense milling byproduct.
    - **Wood Sawdust (`WHWS`)**: Fine wood particulate matching ground powder particle sizing.
-   - **Brick Powder (`WHBP`)**: Inert mineral powder adding weight and red tint.
+   - **Brick / Mineral Bulk (`WHBM`)**: Inert mineral/bulking powder adding weight and red tint.
    - **Gram Meal (`WHGM`)**: Chickpea/pulse flour diluting pungency and color.
 
 *(5 adulterants × 3 levels = 15 adulterated classes + 1 pure class = **16 classes total**).*
